@@ -1,6 +1,188 @@
-/// Housekeeping jobs, the change report and the review list. Owned by the tidy worker.
+/// Job settings, persistent safety counters and reporting.
 namespace hemoscout
 
-priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
-priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
-priv fn run_review(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
+@derive(std.Json)
+struct TidyMark {
+    key: str
+    at: u64
+}
+
+@derive(std.Json)
+struct HeldMovie {
+    app: str
+    tmdb: u64
+    title: str
+}
+
+@derive(std.Json)
+struct TidyState {
+    job: str
+    live: bool = false
+    checked: u64 = 0
+    ok: bool = true
+    summary: str = ""
+    warnings: Vec<str> = []
+    hard: Vec<str> = []
+    offline: Vec<str> = []
+    marks: Vec<TidyMark> = []
+    held: Vec<HeldMovie> = []
+    last_hook: u64 = 0
+}
+
+struct TidyRun {
+    dir: str
+    trigger: str
+    state: TidyState
+    prior: TidyState
+    actions: u64 = 0
+    interrupted: bool = false
+}
+
+priv fn tidy_close(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) ?? return }
+
+priv fn tidy_text(path: str, otherwise: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return otherwise.clone() }
+    std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read $path" }
+}
+
+priv fn tidy_state(dir: str, job: str) -> TidyState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$dir/tidy-$job.json"
+    let raw = tidy_text(path, std.json.encode(TidyState { job: job.clone() }))?
+    let state = std.json.decode<TidyState>(raw) ?? fail Problem { message: "damaged $path" }
+    if state.job != job { fail Problem { message: "wrong job in $path" } }
+    state
+}
+
+priv fn tidy_save(t: TidyRun) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_file("${t.dir}/tidy-${t.state.job}.json", std.json.encode(t.state))?
+}
+
+/// Do not let a release title or health message control the terminal.
+priv fn tidy_line(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() { if bytes[i] < 32 || bytes[i] == 127 { bytes[i] = 32 } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn tidy_unavailable(message: str) -> str {
+    if message.starts_with("no answer") || message.contains("took too long") || message.starts_with("HTTP 5") || message == "incomplete reply" { "offline" } else { "error" }
+}
+
+priv fn tidy_event(t: TidyRun, name: str, action: str, id: u64, label: str, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let e = Event { at: now_seconds(), app: name.clone(), kind: t.state.job.clone(), action: action.clone(), item: id, label: label.clone(), reason: reason.clone(), trigger: t.trigger.clone() }
+    append_event(t.dir, e)?
+    emit("$name ${t.state.job} $action ${tidy_line(label)} ${tidy_line(reason)}\n")
+}
+
+priv fn tidy_action(mut t: TidyRun, name: str, id: u64, label: str, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    t.actions += 1
+    tidy_event(t, name, if t.state.live { "done" } else { "would-do" }, id, label, reason)?
+}
+
+priv fn tidy_warning(mut t: TidyRun, name: str, reason: str, level: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let message = "$name: $reason"
+    if t.state.warnings.contains(message) { return }
+    if level == "offline" { t.state.offline.push(name.clone()) }
+    if level == "hard" || (level == "offline" && t.prior.offline.contains(name.clone())) { t.state.hard.push(message.clone()) }
+    t.state.warnings.push(message.clone())
+    if level != "warning" { t.state.ok = false }
+    if !t.prior.warnings.contains(message) || (t.state.hard.contains(message) && !t.prior.hard.contains(message)) {
+        tidy_event(t, name, if level == "warning" { "info" } else { "error" }, 0, "", reason)?
+    }
+}
+
+priv fn tidy_setting(r: Rules, job: str, key: str, fallback: str) -> str {
+    for e in r.tidy { if e.section == job && e.key == key { return e.value.clone() } }
+    fallback.clone()
+}
+
+priv fn tidy_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in text.split("|") { if !p.trim().is_empty() { out.push(p.trim().clone()) } }
+    out
+}
+
+priv fn tidy_apps(r: Rules, job: str) -> Vec<App> fails { Usage } {
+    let keys = match job {
+        "queue" => "remove remove.radarr remove.sonarr remove_if_file blocklist import_by_id id_message review_after_minutes hook hook_argument_file"
+        "health" => "prowlarr ignore quiet reset_indexers client_messages indexer_message"
+        _ => "tag except_tag languages min_year genres keywords keyword_except soft_keywords soft_genres soft_except overview overview_except studios released_only max_removals"
+    }
+    let present = false
+    for e in r.tidy {
+        if e.section != job { continue }
+        present = true
+        let k = e.key.clone()
+        let n = e.line
+        if k.is_empty() || k == "apps" { continue }
+        if k == "every_minutes" { let _ = whole(e.value, n, 1, 525600)?; continue }
+        if !words("live $keys").contains(k) {
+            if job == "health" && (k.starts_with("container.") || k.starts_with("database.")) { continue }
+            fail bad_line(n, "unknown tidy $job setting $k")
+        }
+        if words("live import_by_id reset_indexers released_only").contains(k) { let _ = yes_no(e.value, n)? }
+        if k == "quiet" && (!valid_hours(e.value) || words(e.value).is_empty()) { fail bad_line(n, "bad quiet hours") }
+        if k == "min_year" { let _ = whole(e.value, n, 0, 9999)? }
+        if words("review_after_minutes max_removals").contains(k) { let _ = whole(e.value, n, 0, 525600)? }
+    }
+    let apps: Vec<App> = []
+    if !present { return apps }
+    let selected = tidy_setting(r, job, "apps", "")
+    let names = words(selected)
+    if !selected.is_empty() && names.is_empty() { fail Usage { message: "empty app list" } }
+    let p = words(tidy_setting(r, job, "prowlarr", ""))
+    for a in r.apps {
+        if !p.is_empty() && names.is_empty() { continue }
+        if job == "lists" && a.kind != "radarr" { continue }
+        if names.is_empty() || names.contains(a.name.clone()) { apps.push(a.clone()) }
+    }
+    if !p.is_empty() {
+        if p.len() != 2 || !p[0].starts_with("http://") { fail Usage { message: "prowlarr needs http://URL KEYFILE" } }
+        for a in apps { if a.name == "prowlarr" { fail Usage { message: "duplicate prowlarr" } } }
+        let url = p[0].clone()
+        if url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+        apps.push(App { name: "prowlarr", kind: "prowlarr", url, key_file: p[1].clone() })
+    }
+    for name in names {
+        let found = false
+        for a in apps { if a.name == name { found = true } }
+        if !found { fail Usage { message: "unknown or incompatible app $name for tidy $job" } }
+    }
+    if apps.is_empty() { fail Usage { message: "no apps for tidy $job" } }
+    if job == "lists" && tidy_setting(r, job, "tag", "").is_empty() { fail Usage { message: "tidy lists needs tag" } }
+    apps
+}
+
+priv fn tidy_field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn tidy_str(v: std.json.Value, key: str) -> str { tidy_field(v, key).as_str() ?? "" }
+priv fn tidy_num(v: std.json.Value, key: str) -> u64 { tidy_field(v, key).as_u64() ?? 0 }
+priv fn tidy_at(v: std.json.Value, i: u64) -> std.json.Value { v.at(i) ?? .Null }
+
+priv fn tidy_get(a: App, key: str, path: str) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let raw = call_app(a, key, "GET", path, "", 60)?
+    std.json.Value.parse(raw) ?? fail Problem { message: "invalid JSON" }
+}
+
+priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } {
+    let job = o.args[0].clone()
+    let apps = tidy_apps(r, job)?
+    if apps.is_empty() { return 0 }
+    let live = !o.dry && tidy_setting(r, job, "live", "no") == "yes"
+    if live && (!tidy_setting(r, job, "hook", "").is_empty() || tidy_setting(r, job, "reset_indexers", "no") == "yes") {
+        let st = std.sys.Fs.stat(o.config)?
+        if st.kind != .File || (st.mode & 18) != 0 { fail Usage { message: "hook/reset needs a regular settings file not writable by group or others" } }
+    }
+    state_dir(o.state)?
+    let lock = take_lock(o.state, 60)?
+    defer tidy_close(move lock)
+    let prior = tidy_state(o.state, job)?
+    let state = TidyState { job: job.clone(), live, checked: now_seconds(), marks: prior.marks.clone(), held: prior.held.clone(), last_hook: prior.last_hook }
+    let t = TidyRun { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, state, prior }
+    if job == "queue" { tidy_queue(mut t, r, apps)? }
+    if job == "lists" { tidy_lists(mut t, r, apps)? }
+    if job == "health" { tidy_health(mut t, r, apps)? }
+    t.state.summary = "${t.actions} actions, ${t.state.warnings.len()} warnings"
+    tidy_save(t)?
+    if t.interrupted { return 143 }
+    if t.state.ok { 0 } else { 1 }
+}

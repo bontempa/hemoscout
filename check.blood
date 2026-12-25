@@ -1,0 +1,55 @@
+/// Compare snapshots, not the event stream: a warning can disappear and later return.
+namespace hemoscout
+
+@derive(std.Json)
+struct CheckedApp { name: str, checked: u64, offline: bool, hard: bool }
+
+@derive(std.Json)
+struct CheckedState {
+    warnings: Vec<str> = []
+    hard: Vec<str> = []
+    apps: Vec<CheckedApp> = []
+}
+
+priv fn check_snapshot(r: Rules, dir: str, old: CheckedState) -> CheckedState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let next = CheckedState {}
+    for a in r.apps {
+        let raw = tidy_text("$dir/status-${a.name}.json", "")?
+        if raw.is_empty() { continue }
+        let status = std.json.decode<AppStatus>(raw) ?? fail Problem { message: "damaged status for ${a.name}" }
+        let error = status.error.clone()
+        let offline = !status.ok && (error.contains("no answer") || error.contains("unreachable") || error.contains("took too long") || error.starts_with("HTTP 5"))
+        let hard = false
+        for p in old.apps {
+            if p.name == a.name && offline && p.offline { hard = p.hard || status.checked > p.checked }
+        }
+        next.apps.push(CheckedApp { name: a.name.clone(), checked: status.checked, offline, hard })
+        if !status.ok && !error.is_empty() {
+            let msg = "${a.name}: $error"
+            next.warnings.push(msg.clone())
+            if hard { next.hard.push(msg.clone()) }
+        }
+    }
+    for job in words(TIDY_JOBS) {
+        if tidy_setting(r, job, "", "absent") == "absent" { continue }
+        let s = tidy_state(dir, job)?
+        for m in s.warnings { next.warnings.push("$job: $m") }
+        for m in s.hard { next.hard.push("$job: $m") }
+    }
+    next
+}
+
+priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    state_dir(o.state)?
+    let lock = take_lock(o.state, 60)?
+    defer tidy_close(move lock)
+    let path = "${o.state}/checked.json"
+    let raw = tidy_text(path, std.json.encode(CheckedState {}))?
+    let old = std.json.decode<CheckedState>(raw) ?? fail Problem { message: "damaged checked.json" }
+    let next = check_snapshot(r, o.state, old)?
+    for m in next.warnings {
+        if !old.warnings.contains(m.clone()) || (next.hard.contains(m.clone()) && !old.hard.contains(m.clone())) { emit("${tidy_line(m)}\n") }
+    }
+    replace_file(path, std.json.encode(next))?
+    if next.hard.is_empty() { 0 } else { 1 }
+}
