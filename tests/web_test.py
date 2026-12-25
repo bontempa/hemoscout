@@ -179,6 +179,24 @@ class Web(Case):
                 self.request("/logout", code, "POST", body=b"{}", extra=extra, omit=omit)
             self.request("/logout", 413, "POST", body=b"x" * 4097)
 
+    def test_scheduled_live_jobs_with_hook_and_reset(self):
+        """The server hands jobs a private copy of the settings; their safety check must accept it."""
+        extra = (
+            "[tidy queue]\napps = radarr\nlive = yes\nhook = /bin/true\n"
+            f"[tidy health]\napps = radarr\nlive = yes\nreset_indexers = yes\n"
+            f"container.radarr = fake-nebula\ndatabase.radarr = {self.root}/fiction.db\n"
+        )
+        files = [self.state / f"tidy-{job}.json" for job in ("queue", "health")]
+        with self.serving(extra=extra):
+            until(lambda: all(f.exists() for f in files), 15)
+            for f in files:
+                saved = json.loads(f.read_text())
+                self.assertTrue(saved["ok"] and saved["live"], saved)
+        # A settings file others can edit must not reach jobs that run commands.
+        self.cfg.chmod(0o666)
+        p = self.spawn("serve")
+        self.assertEqual(p.wait(10), 2)
+
     def test_overview_waiting_and_review(self):
         self.r.data["wanted/missing"] = [movie(i) for i in range(1, 5)]
         with self.serving(extra="[tidy health]\napps = radarr\nlive = no\n"):

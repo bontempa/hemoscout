@@ -322,6 +322,21 @@ class Tidy(Case):
             if self.log():
                 self.assertEqual(self.log()[-1], "docker start fake-nebula")
 
+    def test_check_reports_a_scheduled_job_that_never_finished(self):
+        self.job("health", "apps = radarr\n", "no")
+        self.tidy("health")
+        file = self.state / "schedule.json"
+        start = lambda at: file.write_text(json.dumps([dict(what="tidy", app="health", at=at)]))
+        start(now() - 60)  # may still be running
+        self.assertFalse(self.check())
+        saved = self.state / "tidy-health.json"
+        saved.write_text(json.dumps(dict(json.loads(saved.read_text()), checked=now() - 1800)))
+        start(now() - 900)
+        self.assertIn("health: the scheduled job did not finish", self.check(1))
+        self.assertFalse(self.check(1))
+        self.tidy("health")
+        self.assertFalse(self.check())
+
     def test_check_healthy_then_two_failures_then_recovery(self):
         self.job("health", "apps = radarr\n", "no")
         self.tidy("health")

@@ -166,15 +166,21 @@ priv fn tidy_get(a: App, key: str, path: str) -> std.json.Value needs { std.sys.
     std.json.Value.parse(raw) ?? fail Problem { message: "invalid JSON" }
 }
 
+/// A hook or a reset runs commands named in the settings, so nobody else may be able to edit them.
+/// Links are followed: a job started by the server reads the server's private copy through /proc.
+priv fn trusted_settings(path: str, r: Rules, job: str) needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if tidy_setting(r, job, "live", "no") != "yes" { return }
+    if tidy_setting(r, job, "hook", "").is_empty() && tidy_setting(r, job, "reset_indexers", "no") != "yes" { return }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    if st.kind != .File || (st.mode & 18) != 0 { fail Usage { message: "hook/reset needs a regular settings file not writable by group or others" } }
+}
+
 priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } {
     let job = o.args[0].clone()
     let apps = tidy_apps(r, job)?
     if apps.is_empty() { return 0 }
     let live = !o.dry && tidy_setting(r, job, "live", "no") == "yes"
-    if live && (!tidy_setting(r, job, "hook", "").is_empty() || tidy_setting(r, job, "reset_indexers", "no") == "yes") {
-        let st = std.sys.Fs.stat(o.config)?
-        if st.kind != .File || (st.mode & 18) != 0 { fail Usage { message: "hook/reset needs a regular settings file not writable by group or others" } }
-    }
+    if live { trusted_settings(o.config, r, job)? }
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)

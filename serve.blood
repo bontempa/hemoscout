@@ -10,6 +10,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.sys.Net, std.sys.Poll, std
     // live flags. Children open the unlinked snapshot through the parent's fd.
     let text = std.sys.Fs.read_text(o.config) ?? fail Problem { message: "cannot read settings" }
     let rules = parse_rules(text)?
+    for job in words(TIDY_JOBS) { trusted_settings(o.config, rules, job)? }
     let s = rules.server.clone()
     if s.token_file.is_empty() { fail Problem { message: "serve needs token_file in [server]" } }
     let token = read_token(s.token_file)?

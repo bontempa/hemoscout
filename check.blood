@@ -11,6 +11,20 @@ struct CheckedState {
     apps: Vec<CheckedApp> = []
 }
 
+/// A scheduled job that started but never saved a result left no warning of its own.
+priv fn check_unfinished(dir: str, now: u64, apps: Vec<CheckedApp>) -> Vec<str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let out: Vec<str> = []
+    let starts = std.json.decode<Vec<Start>>(tidy_text("$dir/schedule.json", "[]")?) ?? fail Problem { message: "damaged schedule.json" }
+    for s in starts {
+        if now < s.at || now - s.at < 600 { continue }
+        let saved: Option<u64> = .None
+        if s.what == "tidy" { saved = .Some(tidy_state(dir, s.app)?.checked) }
+        for a in apps { if s.what == "run" && a.name == s.app { saved = .Some(a.checked) } }
+        if saved is .Some(at) { if at < s.at { out.push("${s.app}: the scheduled job did not finish") } }
+    }
+    out
+}
+
 priv fn check_snapshot(r: Rules, dir: str, old: CheckedState) -> CheckedState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let next = CheckedState {}
     for a in r.apps {
@@ -47,6 +61,7 @@ priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Clock,
     let raw = tidy_text(path, std.json.encode(CheckedState {}))?
     let old = std.json.decode<CheckedState>(raw) ?? fail Problem { message: "damaged checked.json" }
     let next = check_snapshot(r, o.state, old)?
+    for m in check_unfinished(o.state, now_seconds(), next.apps)? { next.warnings.push(m.clone()); next.hard.push(m.clone()) }
     for m in next.warnings {
         if !old.warnings.contains(m.clone()) || (next.hard.contains(m.clone()) && !old.hard.contains(m.clone())) { emit("${tidy_line(m)}\n") }
     }
