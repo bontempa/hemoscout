@@ -1,0 +1,18 @@
+# Copy to ~/.config/systemd/user/, then: systemctl --user enable --now hemoscout
+[Unit]
+Description=hemoscout search scheduler and dashboard
+
+[Service]
+ExecStart=%h/.local/bin/hemoscout serve
+Restart=on-failure
+RestartSec=3
+# Stop only the server. An action it started is a separate process and must be allowed to finish.
+KillMode=process
+# Children read full media libraries.
+MemoryMax=1G
+UMask=0077
+NoNewPrivileges=true
+LimitCORE=0
+
+[Install]
+WantedBy=default.target

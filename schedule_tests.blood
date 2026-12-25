@@ -1,0 +1,46 @@
+namespace hemoscout
+
+test "scheduler picks the oldest due start; pausing an app never pauses a job of the same name" {
+    let tasks: Vec<Task> = [Task { start: Start { what: "run", app: "queue", at: 100 }, live: true, interval: 60 },
+                 Task { start: Start { what: "tidy", app: "queue", at: 120 }, live: false, interval: 60 }]
+    assert !due_index(tasks,[],159).is_some()
+    assert (due_index(tasks,[],160) ?? 9) == 0
+    assert !due_index(tasks,["queue"],179).is_some()
+    assert (due_index(tasks,["queue"],180) ?? 9) == 1
+    assert (due_index(tasks,[],200) ?? 9) == 0
+    tasks[0].start.at = 200
+    assert (due_index(tasks,[],200) ?? 9) == 1
+    tasks[1].start.at = std.u64.MAX
+    assert !due_index(tasks,[],201).is_some()
+}
+
+test "activity keeps reverse file order within a second and filters before counting" {
+    let events: Vec<Event> = []
+    for i in 0..9 { events.push(Event { app: "tv", kind: "missing", item: i, at: 10, action: "searched" }) }
+    events.push(Event { app: "movies", kind: "cycle", at: 11, action: "done" })
+    let q = event_query("app=tv&kind=missing&action=searched&limit=4&before=11") catch { Problem { .. } => { assert false; return } }
+    let first = event_page(events,q)
+    assert first.events.len() == 4 && first.events[0].item == 8 && first.more
+    q.skip = 8
+    let last = event_page(events,q)
+    assert last.events.len() == 1 && last.events[0].item == 0 && !last.more
+    q.before = 10
+    q.skip = 0
+    assert event_page(events,q).events.is_empty()
+    for raw in ["limit=0","limit=201","limit=-1","before=NaN","skip=a","xxx"] { assert (try event_query(raw)).is_err() }
+}
+
+test "fourteen UTC days include today, not previews or expired entries" {
+    let rows: Vec<Event> = []
+    for i in 1..16 { rows.push(Event { app: "tv", kind: "missing", at: i * 86400, action: "searched" }) }
+    rows.push(Event { app: "tv", kind: "cutoff", at: 15*86400, action: "would-search" })
+    let days = chart_days(rows,[App { name: "tv", kind: "sonarr" },App { name: "films", kind: "radarr" }],15*86400)
+    assert days.len() == 28 && days[0].day == 2 * 86400
+    assert days[0].searched == 1 && days[13].searched == 1 && days[27].searched == 0
+}
+
+test "session and bearer use the hemoscout names" {
+    let request = parse_request("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: unrelated=X; hemoscout=abc; b=2\r\nAuthorization: Bearer abc", "machine", []) catch { Problem { .. } => { assert false; return } }
+    assert request.cookie == "abc" && request.bearer == "abc"
+    assert set_cookie("id",false).cookie.starts_with("hemoscout=id;")
+}

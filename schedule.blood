@@ -1,0 +1,193 @@
+/// One detached CLI child at a time. The server owns only its output and exit status.
+namespace hemoscout
+
+@derive(std.Json)
+pub struct Running {
+    pub what: str
+    pub app: str
+    pub since: u64
+}
+
+@derive(std.Json)
+pub struct Start {
+    pub what: str
+    pub app: str
+    pub at: u64 = 0
+}
+
+pub struct Task {
+    pub start: Start
+    pub interval: u64
+    pub live: bool
+    pub failed: bool = false
+}
+
+pub struct Server {
+    pub options: Options
+    pub rules: Rules
+    pub host: str
+    pub token: str
+    pub paused: Vec<str>
+    pub tasks: Vec<Task>
+    pub sessions: Vec<Session> = []
+    pub job: Option<Running> = .None
+    pub pipe: i32 = -1
+    pub output: str = ""
+    pub warning: str = ""
+    pub history: Vec<Event> = []
+    pub stamp: Option<std.sys.Stat> = .None
+}
+
+priv fn paused_apps(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    std.json.decode<Vec<str>>(web_file("$dir/paused.json", "[]")?) ?? fail Problem { message: "cannot read paused.json" }
+}
+
+priv fn timetable(r: Rules, dir: str) -> Vec<Task> needs { std.sys.Fs } fails { Problem, Usage } {
+    let tasks: Vec<Task> = []
+    for a in r.apps {
+        if a.name.starts_with("-") { fail bad_line(a.line,"app name cannot start with a dash") }
+        tasks.push(Task { start: Start { what: "run", app: a.name.clone() }, live: a.live, interval: a.every_minutes * 60 })
+    }
+    for name in words(TIDY_JOBS) {
+        let present = false
+        let job = Task { start: Start { what: "tidy", app: name.clone() }, interval: 1800, live: false }
+        for e in r.tidy {
+            if e.section != name { continue }
+            present = true
+            if e.key == "every_minutes" { job.interval = whole(e.value,e.line,1,525600)? * 60 }
+            if e.key == "live" { job.live = yes_no(e.value,e.line)? }
+        }
+        if present { tasks.push(job) }
+    }
+    let saved = std.json.decode<Vec<Start>>(web_file("$dir/schedule.json", "[]")?) ?? fail Problem { message: "cannot read schedule.json" }
+    for i in 0..tasks.len() {
+        for prev in saved {
+            if prev.what == tasks[i].start.what && prev.app == tasks[i].start.app { tasks[i].start.at = prev.at }
+        }
+    }
+    tasks
+}
+
+priv fn next_start(t: Task) -> u64 {
+    if t.start.at == 0 { return 0 }
+    std.num.min(t.start.at,std.u64.MAX - t.interval) + t.interval
+}
+
+priv fn due_index(tasks: Vec<Task>, paused: Vec<str>, now: u64) -> Option<u64> {
+    let earliest = now
+    let chosen: Option<u64> = .None
+    for i in 0..tasks.len() {
+        let t = tasks[i].clone()
+        if t.start.what == "run" && paused.contains(t.start.app) { continue }
+        let due = next_start(t)
+        if due <= earliest && (due < earliest || !chosen.is_some()) { earliest = due; chosen = .Some(i) }
+    }
+    chosen
+}
+
+priv fn tick(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>) needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if due_index(s.tasks,s.paused,now_seconds()) is .Some(i) { let _ = launch(mut s,mut poll,mut slot,i,true)? }
+    s.warning = ""
+}
+
+// Blood 0.0.23 keeps IoChild's capture fd private. In this single-threaded
+// process the only new pipe across spawn_io is the merged output pipe.
+// Borrow its number for Poll only; IoChild retains ownership and performs I/O.
+priv fn pipes() -> Vec<i32> needs { std.sys.Fs } {
+    let out: Vec<i32> = []
+    let entries = std.sys.Fs.list("/proc/self/fd") ?? return out
+    for entry in entries {
+        let link = std.sys.Fs.read_link("/proc/self/fd/${entry.name}") ?? continue
+        if link.starts_with("pipe:[") { out.push(std.num.parse_i32(entry.name) ?? continue) }
+    }
+    out
+}
+
+priv fn detach(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move slot {
+        .None => ()
+        .Some(c) => {
+            let result = std.sys.IoChild.detach(move c)
+            match move result {
+                .Ok(_) => ()
+                .Err(std.sys.IoDetachError { child, error: _ }) => { let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown }
+            }
+        }
+    }
+}
+
+priv fn launch(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, i: u64, scheduled: bool) -> Reply needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if slot.is_some() { return refuse(409,"a job is running") }
+    let o = s.options.clone()
+    let start = s.tasks[i].start.clone()
+    start.at = now_seconds()
+    let args: Vec<str> = ["--config",o.config.clone(),"--state",o.state.clone(),start.what.clone(),start.app.clone()]
+    if scheduled { args.push("--scheduled") }
+    let bad = Problem { message: "could not start job" }
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = args
+    let starts: Vec<Start> = []
+    for k in 0..s.tasks.len() { starts.push(if k == i { start.clone() } else { s.tasks[k].start.clone() }) }
+    replace_file("${o.state}/schedule.json", std.json.encode(starts)) ?? fail Problem { message: "cannot write schedule.json" }
+    s.tasks[i].start = start.clone()
+    s.tasks[i].failed = true
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: false, detached: true }
+    let before = pipes()
+    let child = std.sys.spawn_io(cmd, options) ?? fail bad
+    detach(std.mem.replace(mut slot, .Some(move child)))
+    for fd in pipes() {
+        if before.contains(fd) { continue }
+        if (try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: 3 }, std.sys.Interest.of(.Readable))).is_ok() { s.pipe = fd }
+        break
+    }
+    s.output = ""
+    s.job = .Some(Running { what: start.what.clone(), app: start.app.clone(), since: start.at })
+    Reply { status: "202 Accepted", body: std.json.encode(s.job) }
+}
+
+priv fn tail_output(text: str) -> str {
+    if text.len() <= 65536 { return text.clone() }
+    let start = text.len()-65536
+    while start < text.len() && (text.byte(start) & 192) == 128 { start += 1 }
+    text[start..].clone()
+}
+
+priv fn unregister(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll } {
+    // A closed pipe may have already disappeared from epoll.
+    std.sys.Poll.deregister(mut poll, fd) ?? return
+}
+
+priv fn update(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Poll } {
+    let .Some(current) = s.job else { return }
+    let job = current.clone()
+    let next = slot.take()
+    match move next {
+        .None => ()
+        .Some(owned) => {
+            let c = move owned
+            let data = std.bytes.Bytes.new()
+            let eof = false
+            while data.len() < 131072 {
+                let count = c.read_stdout_within(mut data, 0) ?? break
+                if count == 0 { eof = true; break }
+            }
+            if data.len() > 0 {
+                s.output.push(std.text.from_utf8_lossy(data.view_of()))
+                s.output = tail_output(s.output)
+            }
+            if eof {
+                if s.pipe >= 0 {
+                    unregister(mut poll, s.pipe)
+                    s.pipe = -1
+                }
+                let exit = std.sys.IoChild.wait(move c) ?? std.sys.Exit.Unknown
+                for i in 0..s.tasks.len() {
+                    if s.tasks[i].start.what == job.what && s.tasks[i].start.app == job.app { s.tasks[i].failed = exit != .Code(0) }
+                }
+                // Output may contain secrets. Only expose the exit verdict.
+                s.output = ""
+                s.job = .None
+            } else { detach(std.mem.replace(mut slot, .Some(move c))) }
+        }
+    }
+}
