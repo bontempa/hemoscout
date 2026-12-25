@@ -66,8 +66,9 @@ priv fn call_app(a: App, key: str, method: str, path: str, body: str, seconds: u
     let poll = std.sys.Poll.open() ?? fail gone
     defer close_poll(mut poll)
     std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? fail gone
+    let api = if a.kind == "prowlarr" { "v1" } else { "v3" }
     let tx = std.bytes.Bytes.new()
-    tx.push_str("$method ${t.base}/api/v3$path HTTP/1.0\r\nHost: ${t.host}:${t.port}\r\nX-Api-Key: $key\r\nAccept: application/json\r\nConnection: close\r\n")
+    tx.push_str("$method ${t.base}/api/$api$path HTTP/1.0\r\nHost: ${t.host}:${t.port}\r\nX-Api-Key: $key\r\nAccept: application/json\r\nConnection: close\r\n")
     if !body.is_empty() { tx.push_str("Content-Type: application/json\r\n") }
     if method != "GET" { tx.push_str("Content-Length: ${body.len()}\r\n") }
     tx.push_str("\r\n")

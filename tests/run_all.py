@@ -20,11 +20,11 @@ Interpretations of CONTRACT.md used by this independent suite:
 * Tidy live is independent of search live. Queue matching uses statusMessages;
   review age starts at first observation. A new search may be explicit or via
   skipRedownload=false. Hooks and reset counters survive separate invocations.
-  Indexer warnings trigger resets; quiet suppresses only client warnings and
-  resets. SQL is passed by argument. The second unreachable check is hard;
+  Indexer warnings trigger resets; quiet holds client warnings, resets
+  and the lockout a reset would clear. SQL is passed by argument. The second unreachable check is hard;
   an unchanged hard failure must be silent, with repeat exit status unspecified.
 * List languages are allowed, genres/keywords forbidden, matches case-insensitive;
-  keyword is a title substring. Temporary exclusions use a stored date or lookup.
+  keyword is a TMDb keyword, not title text. Temporary exclusions use a stored date or lookup.
   No tidy state schema was prescribed: age tests shift timestamps, not IDs.
 """
 

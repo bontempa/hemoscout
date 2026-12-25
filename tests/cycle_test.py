@@ -177,7 +177,7 @@ class Cycle(Case):
         self.run_app()
         self.commands([])
         self.assertFalse(calls(self.r, "queue"))
-        self.assertEqual(sum(e["action"] == "info" and e["kind"] != "cycle" for e in self.lines()), 1)
+        self.assertEqual(sum(e["action"] == "info" for e in self.lines()), 1)
 
     def test_sonarr_series_tags_air_and_queue(self):
         self.configure("sonarr", only_tags="blue", grace_hours=1)
@@ -525,7 +525,7 @@ class Cycle(Case):
             self.assertFalse(self.r.calls)
 
     def test_compact_newest_line_not_highest_timestamp(self):
-        self.seed([search(1)] * 30 + [search(1, at=now() - 30 * 86400), search(2)])
+        self.seed([search(1, at=now() - 7200)] * 30 + [search(1, at=now() - 30 * 86400), search(2)])
         self.r.data[M] = [movie(1), movie(2)]
         f = self.state / "searches.jsonl"
         with f.open() as old:
@@ -536,7 +536,7 @@ class Cycle(Case):
         self.assertEqual({x["item"] for x in self.ledger()}, {1, 2})
 
     def test_large_history_and_event_retention(self):
-        self.seed([search(i) for i in range(1, 20001)] + [search(1)])
+        self.seed([search(i, at=now() - 7200) for i in range(1, 20001)] + [search(1)])
         self.seed(
             [event(i) for i in range(1, 20004)] + ["broken", event(77, at=now() - 31 * 86400)], "events.jsonl"
         )

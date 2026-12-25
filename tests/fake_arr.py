@@ -126,6 +126,7 @@ class Arr:
         }
         self.data["system/status"] = {"version": "8.2.3"}
         self.fault = {}  # path -> status, fault name, gate Event or ordered list thereof
+        self.catalog = []
         self.calls = []
         self.writes = []
         self.before = []
@@ -140,6 +141,7 @@ class Arr:
                 root, _, i = path.partition("/")
                 if root == "movie" and q.get("addImportExclusion") == "true":
                     row = next(x for x in self.data[root] if str(x["id"]) == i)
+                    self.catalog.append(row)
                     self.data["exclusions"].append(
                         dict(
                             id=500 + len(self.writes),
@@ -156,10 +158,13 @@ class Arr:
             raise KeyError(path)
         if path.startswith("movie/"):
             if path == "movie/lookup/tmdb":
-                return next(x for x in self.data["movie"] if str(x["tmdbId"]) == q.get("tmdbId"))
+                rows = self.data["movie"] + self.catalog  # a lookup also knows movies no longer in the library
+                return next(x for x in rows if str(x["tmdbId"]) == q.get("tmdbId"))
             if path.startswith("movie/lookup"):
                 return self.data["movie"]
             return next(x for x in self.data["movie"] if str(x["id"]) == path.split("/")[-1])
+        if path.startswith("command/"):
+            return {"id": int(path.split("/")[1]), "status": "completed"}
         rows = self.data[path]
         if path == "episode":
             return [x for x in rows if str(x["seriesId"]) == q.get("seriesId")]
@@ -254,6 +259,7 @@ class Case(unittest.TestCase):
         self.credential = secrets.token_hex(16)
         self.key.write_text(self.credential)
         (self.root / "token").write_text(self.token)
+        (self.root / "token").chmod(0o600)
         for port in PORTS:
             try:
                 srv = ThreadingHTTPServer((HOST, port), Handler)

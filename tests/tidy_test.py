@@ -250,7 +250,8 @@ class Tidy(Case):
         self.reset()
         for i in range(3):
             self.r.data["health"] = [warning(LOCKOUT + str(i))]
-            self.tidy("health")
+            # The fake keeps its warning, so each reset is reported as failed.
+            self.tidy("health", code=(0, 1))
             self.assert_reset(min(i + 1, 2))
 
     def test_ordinary_health_warning_is_not_a_lockout(self):
@@ -304,7 +305,8 @@ class Tidy(Case):
         self.tidy("health")
         msg = self.check()
         self.assertNotIn("PolarDrop", msg)
-        self.assertIn("Copper", msg)
+        # A lockout is left for the next run after the window, which can clear it.
+        self.assertNotIn("Copper", msg)
         self.unchanged()
 
     def test_missing_programs_reported(self):
@@ -342,7 +344,7 @@ class Tidy(Case):
         self.r.data["movie"] = [
             movie(1, tags=[1], hasFile=True, originalLanguage=other),
             movie(2, tags=[1], hasFile=True, genres=["Music"]),
-            movie(3, tags=[1], title="Cactus Loop", hasFile=True),
+            movie(3, tags=[1], title="Cactus Loop", keywords=["Cactus"], hasFile=True),
             movie(4, tags=[1], year=1999),
             movie(5, tags=[1], isAvailable=False, status="announced", digitalRelease=stamp(now() + 90000)),
             movie(6, tags=[1, 2], originalLanguage=other),
@@ -359,7 +361,7 @@ class Tidy(Case):
             movie(10, tags=[1], originalLanguage=dict(id=0, name="Unknown")),
             movie(11, tags=[1], year=2000),
             movie(12, tags=[1], originalLanguage=dict(id=2, name="French")),
-            movie(13, tags=[1], title="Lizard Orbit"),
+            movie(13, tags=[1], title="Lizard Orbit", keywords=["lizard"]),
         ]
 
     def test_list_rules_files_exclusions_exact_limit(self):

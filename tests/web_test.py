@@ -222,7 +222,7 @@ class Web(Case):
             self.assertEqual(self.get("/api/review"), review)
 
     def test_event_filters_order_and_more(self):
-        with self.serving():
+        with self.serving(extra=self.app("sonarr")):
             t = now() - 300
             rows = [event(i, at=t + i) for i in range(201)]
             rows += [

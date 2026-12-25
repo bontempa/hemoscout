@@ -70,7 +70,7 @@ priv fn health_quiet(p: HealthPolicy) -> bool needs { std.sys.Clock } {
 }
 
 priv fn health_read(a: App, key: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
-    let raw = if a.kind == "prowlarr" { call_prowlarr(a, key)? } else { call_app(a, key, "GET", "/health", "", 20)? }
+    let raw = call_app(a, key, "GET", "/health", "", 20)?
     let bad = Problem { message: "invalid health reply" }
     let rows = std.json.Value.parse(raw) ?? fail bad
     if !rows.is_array() { fail bad }
@@ -185,45 +185,4 @@ priv fn tidy_health(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Si
         health_app(mut t, r, a, policy)?
         if t.interrupted { break }
     }
-}
-
-/// Temporary v1 variant; remove once call_app selects the API by kind.
-priv fn call_prowlarr(a: App, key: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
-    let t = target(a.url)?
-    let seconds: u64 = 20
-    let addr = socket_address(t)?
-    let gone = Problem { message: "no answer from ${a.name}" }
-    let until = std.sys.Clock.now() + seconds * 1000000000
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail gone
-    defer std.sys.Net.close_quiet(move fd)
-    std.sys.Net.set_nonblocking(fd, true) ?? fail gone
-    let poll = std.sys.Poll.open() ?? fail gone
-    defer close_poll(mut poll)
-    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? fail gone
-    let tx = std.bytes.Bytes.new()
-    tx.push_str("GET ${t.base}/api/v1/health HTTP/1.0\r\nHost: ${t.host}:${t.port}\r\nX-Api-Key: $key\r\nAccept: application/json\r\nConnection: close\r\n")
-    tx.push_str("\r\n")
-    let events: Vec<std.sys.PollEvent> = []
-    let rx = std.bytes.Bytes.new()
-    let sent: u64 = 0
-    while true {
-        let now = std.sys.Clock.now()
-        if now >= until { fail Problem { message: "${a.name} took too long" } }
-        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? fail gone
-        if events.is_empty() { continue }
-        if sent < tx.len() {
-            match try std.sys.Net.send_from(fd, tx, sent) {
-                .Ok(n) => { sent += n }
-                .Err(e) => { if e.kind != .WouldBlock { fail gone } }
-            }
-            if sent == tx.len() { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail gone }
-            continue
-        }
-        match try std.sys.Net.recv_upto(fd, mut rx, 262144) {
-            .Ok(n) => { if n == 0 { break } }
-            .Err(e) => { if e.kind != .WouldBlock { fail gone } }
-        }
-        if rx.len() > REPLY_LIMIT { fail Problem { message: "reply from ${a.name} is too large" } }
-    }
-    reply_text(rx.view_of())?
 }
