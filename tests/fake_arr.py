@@ -230,6 +230,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw[: len(raw) // 2] if fault == "half" else raw)
         except (ValueError, KeyError, StopIteration, TypeError):
+            if "/movie/lookup/tmdb" in self.path:
+                return self.send_error(500, "Movie was not found")  # as Radarr answers
             self.send_error(404)
         except ConnectionError:
             pass

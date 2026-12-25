@@ -107,4 +107,6 @@ pub struct Usage { pub message: str }
 pub struct Problem {
     pub message: str
     pub code: u64 = 503
+    /// The start of an app's own error text, for decisions only. Never print or save it.
+    pub detail: str = ""
 }

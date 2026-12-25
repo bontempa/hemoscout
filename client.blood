@@ -34,7 +34,7 @@ priv fn find_break(b: [u8]) -> u64 {
     0
 }
 
-/// The body of a complete HTTP/1.x reply, or the reason it cannot be used. Never repeats the server's text.
+/// The body of a complete HTTP/1.x reply, or the reason it cannot be used. The message never repeats the server's text.
 priv fn reply_text(raw: [u8]) -> str fails { Problem } {
     let start = find_break(raw)
     if start == 0 { fail Problem { message: "incomplete reply" } }
@@ -50,7 +50,10 @@ priv fn reply_text(raw: [u8]) -> str fails { Problem } {
     }
     if length is .Some(n) { if raw.len() - start < n { fail Problem { message: "incomplete reply" } } }
     if code == 401 { fail Problem { message: "API key refused", code: 401 } }
-    if code < 200 || code > 299 { fail Problem { message: "HTTP $code", code } }
+    if code < 200 || code > 299 {
+        let end = if raw.len() - start > 2000 { start + 2000 } else { raw.len() }
+        fail Problem { message: "HTTP $code", code, detail: std.text.from_utf8_lossy(raw[start..end]) }
+    }
     std.text.from_utf8_slice(raw[start..]) ?? fail Problem { message: "reply is not UTF-8" }
 }
 

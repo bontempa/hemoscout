@@ -132,9 +132,41 @@ priv fn list_plan(a: App, key: str, p: ListPolicy, mut plan: Vec<ListRemoval>) n
     }
 }
 
+/// Another tool, such as a Radarr script, may add temporary exclusions of its own.
+/// It appends "time TAB tmdbId TAB year TAB title" lines, and each one is taken over once.
+priv fn list_adopt(mut t: TidyRun, r: Rules, a: App) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = tidy_setting(r, "lists", "held_file.${a.name}", "")
+    if path.is_empty() { return }
+    let lines = tidy_text(path, "")?.split("\n")
+    let full = lines.len() - 1 // The last piece is empty or still being written.
+    let seen: u64 = 0
+    let marks: Vec<TidyMark> = []
+    for m in t.state.held_read { if m.key == a.name { seen = m.at } else { marks.push(m.clone()) } }
+    if seen > full { seen = 0 } // The file was replaced by a shorter one.
+    for n in seen..full {
+        let cells = lines[n].split("\t")
+        let tmdb = if cells.len() < 2 { 0 } else { std.num.parse_u64(cells[1].trim().clone()) ?? 0 }
+        if tmdb == 0 { continue }
+        let known = false
+        for h in t.state.held { if h.app == a.name && h.tmdb == tmdb { known = true } }
+        if !known { t.state.held.push(HeldMovie { app: a.name.clone(), tmdb, title: (cells.get(3) ?? "").trim().clone() }) }
+    }
+    marks.push(TidyMark { key: a.name.clone(), at: full })
+    t.state.held_read = move marks
+    tidy_save(t)?
+}
+
 priv fn list_lift(mut t: TidyRun, a: App, key: str, held: HeldMovie, exclusions: std.json.Value) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let id = held.tmdb
-    let meta = tidy_get(a, key, "/movie/lookup/tmdb?tmdbId=$id")?
+    let raw = call_app(a, key, "GET", "/movie/lookup/tmdb?tmdbId=$id", "", 60) catch {
+        Problem { message, code, detail } => {
+            if !detail.contains("was not found") { fail Problem { message, code, detail } }
+            // Gone from TMDb, so it can never be released. Keep the exclusion and stop asking.
+            if t.state.live { tidy_event(t, a.name, "info", id, held.title, "no longer on TMDb; exclusion kept")? }
+            return t.state.live
+        }
+    }
+    let meta = std.json.Value.parse(raw) ?? fail Problem { message: "invalid JSON" }
     if tidy_num(meta, "tmdbId") != 0 && tidy_num(meta, "tmdbId") != id { fail Problem { message: "lookup ID mismatch" } }
     if !list_released(meta, std.sys.Clock.wall()) { return false }
     for i in 0..exclusions.len() {
@@ -201,6 +233,10 @@ priv fn tidy_lists(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Net
     if !t.state.ok { return }
     for i in 0..apps.len() {
         let a = apps[i].clone()
+        list_adopt(mut t, r, a) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")? }
+            _ => ?
+        }
         list_lifts(mut t, a, keys[i]) catch {
             Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")?; continue }
             _ => ?

@@ -26,6 +26,8 @@ struct TidyState {
     offline: Vec<str> = []
     marks: Vec<TidyMark> = []
     held: Vec<HeldMovie> = []
+    /// Lines already taken from each held_file.
+    held_read: Vec<TidyMark> = []
     last_hook: u64 = 0
 }
 
@@ -118,6 +120,7 @@ priv fn tidy_apps(r: Rules, job: str) -> Vec<App> fails { Usage } {
         if k == "every_minutes" { let _ = whole(e.value, n, 1, 525600)?; continue }
         if !words("live $keys").contains(k) {
             if job == "health" && (k.starts_with("container.") || k.starts_with("database.")) { continue }
+            if job == "lists" && k.starts_with("held_file.") { continue }
             fail bad_line(n, "unknown tidy $job setting $k")
         }
         if words("live import_by_id reset_indexers released_only").contains(k) { let _ = yes_no(e.value, n)? }
@@ -176,7 +179,7 @@ priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, 
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)
     let prior = tidy_state(o.state, job)?
-    let state = TidyState { job: job.clone(), live, checked: now_seconds(), marks: prior.marks.clone(), held: prior.held.clone(), last_hook: prior.last_hook }
+    let state = TidyState { job: job.clone(), live, checked: now_seconds(), marks: prior.marks.clone(), held: prior.held.clone(), held_read: prior.held_read.clone(), last_hook: prior.last_hook }
     let t = TidyRun { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, state, prior }
     if job == "queue" { tidy_queue(mut t, r, apps)? }
     if job == "lists" { tidy_lists(mut t, r, apps)? }

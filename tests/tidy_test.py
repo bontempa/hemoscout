@@ -382,6 +382,36 @@ class Tidy(Case):
         self.assertFalse(self.s.calls)
         self.read("tidy-lists.json")
 
+    def test_list_takes_over_other_exclusions(self):
+        file = self.root / "held.tsv"
+        self.lists()
+        self.job("lists", LISTS + f"held_file.radarr = {file}\n")
+        self.r.data["movie"] = []
+        due, later, gone = movie(5), movie(6, digitalRelease=stamp(now() + 90000)), movie(7)
+        self.r.catalog = [due, later]
+        self.r.data["exclusions"] = [
+            dict(id=20 + n, tmdbId=m["tmdbId"], movieTitle=m["title"], movieYear=m["year"])
+            for n, m in enumerate([due, later, gone])
+        ]
+        line = "2026-01-01T00:00:00Z\t{}\t2026\tTitle\n".format
+        text = "".join(line(m["tmdbId"]) for m in (due, later, gone)) + "junk\n"
+        file.write_text(text + line(due["tmdbId"])[:-1])  # the last line is still being written
+        held = lambda: [m["tmdb"] for m in json.loads((self.state / "tidy-lists.json").read_text())["held"]]
+        self.tidy("lists", "--dry-run")
+        self.assertFalse(self.r.writes)
+        self.assertEqual(len(held()), 3)
+        self.tidy("lists")
+        self.assertEqual([w[1] for w in self.r.writes], ["exclusions/20"])
+        self.assertEqual(held(), [later["tmdbId"]])
+        # Lines already taken stay taken; a new line for the same movie counts again.
+        self.tidy("lists")
+        self.assertEqual([w[1] for w in self.r.writes], ["exclusions/20"])
+        self.r.data["exclusions"].append(dict(id=30, tmdbId=due["tmdbId"], movieTitle="x", movieYear=2026))
+        file.write_text(text + line(due["tmdbId"]))
+        self.tidy("lists")
+        self.assertEqual([w[1] for w in self.r.writes], ["exclusions/20", "exclusions/30"])
+        self.assertEqual(file.read_text(), text + line(due["tmdbId"]))
+
     def test_list_temporary_exclusion_only(self):
         self.lists()
         row = self.r.data["movie"][4]
