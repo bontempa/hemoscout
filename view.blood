@@ -1,0 +1,158 @@
+/// Whitelist published fields; never encode Rules or App (URLs, hook arguments, key paths).
+namespace hemoscout
+
+priv fn web_file(path: str, fallback: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let bad = Problem { message: "cannot read state" }
+    if !(std.sys.Fs.exists(path) ?? fail bad) { return fallback.clone() }
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd,33554432) ?? fail bad
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn refresh_history(mut s: Server) needs { std.sys.Fs } fails { Problem } {
+    let path = "${s.options.state}/events.jsonl"
+    if (std.sys.Fs.exists(path) ?? fail Problem { message: "cannot read history" }) {
+        let info = std.sys.Fs.stat(path) ?? fail Problem { message: "cannot read history" }
+        if s.stamp is .Some(last) { if last == info { return } }
+        let text = web_file(path,"")?
+        s.history = []
+        for line in text.split("\n") {
+            let e = std.json.decode<Event>(line) ?? continue
+            s.history.push(e)
+        }
+        s.stamp = .Some(info)
+    } else { s.history = []; s.stamp = .None }
+}
+
+pub struct EventQuery {
+    pub app: str = ""
+    pub kind: str = ""
+    pub action: str = ""
+    pub before: u64 = std.u64.MAX
+    pub limit: u64 = 50
+    pub skip: u64 = 0
+}
+
+@derive(std.Json)
+pub struct EventPage {
+    pub events: Vec<Event> = []
+    pub more: bool = false
+}
+
+priv fn event_query(query: str) -> EventQuery fails { Problem } {
+    let q = EventQuery {}
+    let bad = Problem { code: 400, message: "invalid filter" }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let p = pair.split("=")
+        if p.len() != 2 { fail bad }
+        let v = ""
+        std.enc.push_percent_decode(mut v,p[1]) ?? fail bad
+        if p[0] == "app" { q.app = v.clone() }
+        else if p[0] == "kind" { q.kind = v.clone() }
+        else if p[0] == "action" { q.action = v.clone() }
+        else if p[0] == "limit" { q.limit = number(v) }
+        else if p[0] == "before" { q.before = number(v); if q.before == std.u64.MAX { fail bad } }
+        else if p[0] == "skip" { q.skip = number(v); if q.skip == std.u64.MAX { fail bad } }
+        else { fail bad }
+    }
+    if q.limit < 1 || q.limit > 200 { fail bad }
+    q
+}
+
+/// before is exclusive. The page can also skip a prefix to split a busy second.
+priv fn event_page(rows: Vec<Event>, q: EventQuery) -> EventPage {
+    let page = EventPage {}
+    let i = rows.len()
+    let skip = q.skip
+    while i > 0 {
+        i -= 1
+        if rows[i].at >= q.before || (!q.app.is_empty() && rows[i].app != q.app) { continue }
+        if !q.kind.is_empty() && rows[i].kind != q.kind { continue }
+        if !q.action.is_empty() && rows[i].action != q.action { continue }
+        if skip > 0 { skip -= 1; continue }
+        if page.events.len() == q.limit { page.more = true; break }
+        page.events.push(rows[i].clone())
+    }
+    page
+}
+
+@derive(std.Json)
+pub struct ChartDay {
+    pub day: u64
+    pub app: str
+    pub searched: u64 = 0
+}
+
+priv fn chart_days(rows: Vec<Event>, apps: Vec<App>, now: u64) -> Vec<ChartDay> {
+    let days: Vec<ChartDay> = []
+    let first = std.num.max(now / 86400,13) - 13
+    for a in apps {
+        let offset = days.len()
+        for d in 0..14 { days.push(ChartDay { day: (first+d)*86400, app: a.name.clone() }) }
+        for e in rows {
+            if e.action != "searched" || e.app != a.name { continue }
+            let d = e.at / 86400
+            if d >= first && d < first+14 { days[offset + (d-first)].searched += 1 }
+        }
+    }
+    days
+}
+
+priv fn pass_json(p: Pass) -> str {
+    "{\"on\":${p.on},\"batch\":${p.batch},\"cap\":${p.cap},\"cooldown_days\":${p.cooldown_days}}"
+}
+
+priv fn app_json(dir: str, a: App, t: Task, paused: bool, active: bool) -> str needs { std.sys.Fs } fails { Problem } {
+    let status = AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live }
+    let raw = web_file("$dir/status-${a.name}.json","")?
+    if !raw.is_empty() {
+        status = std.json.decode<AppStatus>(raw) ?? fail Problem { message: "invalid app status" }
+    }
+    status.app = a.name.clone()
+    status.kind = a.kind.clone()
+    status.live = a.live
+    status.paused = paused
+    status.next = if paused { 0 } else { next_start(t) }
+    if t.failed && !active && (status.checked < t.start.at || status.ok && status.checked == t.start.at) {
+        status.ok = false
+        status.error = "Run failed before it saved a result. Check the settings and state folder."
+    }
+    let json = std.json.encode(status)
+    let limits = "{\"missing\":${pass_json(a.missing)},\"cutoff\":${pass_json(a.cutoff)},\"upgrade\":${pass_json(a.upgrade)}}"
+    "${json[0..json.len()-1]},\"every_minutes\":${a.every_minutes},\"limits\":$limits}"
+}
+
+@derive(std.Json)
+pub struct TidyCard {
+    pub job: str
+    pub live: bool
+    pub checked: u64 = 0
+    pub ok: bool = false
+    pub summary: str = ""
+}
+
+priv fn overview(s: Server, now: u64) -> str needs { std.sys.Fs } fails { Problem, std.json.Bad } {
+    let dir = s.options.state.clone()
+    let apps = ""
+    let tidy: Vec<TidyCard> = []
+    for i in 0..s.tasks.len() {
+        let t = s.tasks[i].clone()
+        let name = t.start.app.clone()
+        let active = false
+        if s.job is .Some(job) { active = job.app == name && job.what == t.start.what }
+        if t.start.what == "run" {
+            if !apps.is_empty() { apps.push(",") }
+            apps.push(app_json(dir,s.rules.apps[i],t,s.paused.contains(name),active)?)
+        } else {
+            let data = web_file("$dir/tidy-$name.json","{}")?
+            let c = std.json.Cursor.new(std.bytes.of_str(data))
+            let card = TidyCard { job: name.clone(), live: t.live, checked: c.u64_or("checked",0)?, ok: c.bool_or("ok",false)?, summary: c.str_or("summary","")? }
+            if t.failed && !active && card.checked < t.start.at { card.ok = false; card.summary = "Job failed before it saved a result." }
+            tidy.push(card)
+        }
+    }
+    let days = chart_days(s.history,s.rules.apps,now)
+    "{\"now\":$now,\"version\":\"$VERSION\",\"apps\":[$apps],\"tidy\":${std.json.encode(tidy)},\"running\":${std.json.encode(s.job)},\"days\":${std.json.encode(days)},\"warning\":${std.json.encode(s.warning)}}"
+}

@@ -1,0 +1,92 @@
+/// The public shell never embeds state, credentials or settings.
+namespace hemoscout
+
+@derive(std.Json)
+pub struct Login {
+    pub token: str
+}
+
+priv fn web_array(path: str) -> str needs { std.sys.Fs } fails { Problem, std.json.Bad } {
+    let text = web_file(path,"[]")?
+    if !std.json.Value.parse(text)?.is_array() { fail Problem { message: "invalid list" } }
+    text
+}
+
+priv fn pause_app(mut s: Server, name: str, pause: bool) -> Reply needs { std.sys.Fs } fails { Problem } {
+    let names: Vec<str> = []
+    for x in s.paused { if x != name { names.push(x.clone()) } }
+    if pause { names.push(name.clone()) }
+    replace_file("${s.options.state}/paused.json",std.json.encode(names)) ?? fail Problem { message: "cannot write paused.json" }
+    s.paused = names
+    Reply { status: "204 No Content", body: "" }
+}
+
+priv fn set_cookie(id: str, secure: bool) -> Reply {
+    let age = if id.is_empty() { "0" } else { "43200" }
+    let cookie = "hemoscout=$id; HttpOnly; SameSite=Strict; Path=/; Max-Age=$age"
+    if secure { cookie.push("; Secure") }
+    Reply { status: "204 No Content", body: "", cookie }
+}
+
+priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
+    let url = req.path.split("?")
+    let path = url[0].clone()
+    let now = now_seconds()
+    if !req.post {
+        if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
+        if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
+        if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
+    } else if path == "/login" {
+        let login = std.json.decode<Login>(body) ?? return refuse(401,"sign in")
+        if !same(login.token, s.token) { return refuse(401,"sign in") }
+        let id = random_hex()?
+        remember_session(mut s.sessions, id, now)
+        return set_cookie(id, s.rules.server.secure)
+    }
+    if !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
+    if path == "/logout" && req.post {
+        for i in 0..s.sessions.len() {
+            if same(s.sessions[i].id, req.cookie) { let _ = s.sessions.try_remove(i); break }
+        }
+        return set_cookie("", s.rules.server.secure)
+    }
+    let parts = path.split("/")
+    let wrong = refuse(405,"method not allowed")
+    let missing = refuse(404,"not found")
+    if path == "/" || path == "/health" || path == "/version" || path == "/login" || path == "/logout" { return wrong }
+    if parts.len() < 3 || parts[1] != "api" { return missing }
+    let kind = parts[2].clone()
+    if parts.len() == 3 {
+        if req.post { return wrong }
+        if kind == "overview" || kind == "events" { refresh_history(mut s)? }
+        if kind == "overview" { return Reply { body: overview(s,now)? } }
+        if kind == "review" { return Reply { body: web_array("${s.options.state}/review.json")? } }
+        if kind == "events" {
+            let q = event_query(if url.len() > 1 { url[1].clone() } else { "" })?
+            if !q.app.is_empty() && !has_app(s.rules,q.app) { return missing }
+            return Reply { body: std.json.encode(event_page(s.history,q)) }
+        }
+        return missing
+    }
+    let name = parts[3].clone()
+    if !has_app(s.rules,name) { return missing }
+    if kind == "waiting" && parts.len() == 4 {
+        if req.post { return wrong }
+        return Reply { body: web_array("${s.options.state}/waiting-$name.json")? }
+    }
+    if kind != "apps" || parts.len() != 5 { return missing }
+    if !req.post { return wrong }
+    if slot.is_some() { return refuse(409,"a job is running") }
+    if parts[4] == "run" {
+        for i in 0..s.rules.apps.len() {
+            if s.rules.apps[i].name == name { return launch(mut s, mut poll, mut slot, i, false)? }
+        }
+    }
+    if parts[4] == "pause" || parts[4] == "resume" { return pause_app(mut s,name,parts[4] == "pause")? }
+    missing
+}
+
+priv fn has_app(r: Rules, name: str) -> bool {
+    for a in r.apps { if a.name == name { return true } }
+    false
+}
