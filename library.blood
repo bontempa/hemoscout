@@ -1,0 +1,108 @@
+/// Read each library row once; retain no artwork, media metadata or JSON trees.
+namespace hemoscout
+
+struct LibraryPage {
+    total: u64 = 0
+    items: Vec<Candidate> = []
+}
+
+priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) -> Vec<Candidate> fails { std.json.Bad } {
+    let items: Vec<Candidate> = []
+    while rows.next_elem()? is .Some(entry) {
+        let row = entry
+        let c = Candidate { id: 0 }
+        let monitored = mode == "wanted" || mode == "tv"
+        let file = false
+        let available = false
+        let cutoff = false
+        let priority: u64 = 10
+        let title = series.label.clone()
+        let season: u64 = 0
+        let number: u64 = 0
+        while row.next_field()? is .Some(f) {
+            let v = f.value
+            match f.key_str()? {
+                "id" => { c.id = v.as_u64()? }
+                "title" => { c.label = v.as_str()? }
+                "seasonNumber" => { season = v.as_u64()? }
+                "episodeNumber" => { number = v.as_u64()? }
+                "monitored" => { monitored = v.as_bool()? }
+                "hasFile" => { file = v.as_bool()? }
+                "isAvailable" => { available = v.as_bool()? }
+                "qualityCutoffNotMet" => { c.cutoff_checked = true; cutoff = cutoff || v.as_bool()? }
+                "episodeFile" | "movieFile" => {
+                    if mode == "episodes" || mode == "movies" {
+                        if (v.opt_bool("qualityCutoffNotMet") ?? .None) is .Some(unmet) {
+                            c.cutoff_checked = true
+                            cutoff = cutoff || unmet
+                        }
+                    }
+                }
+                "series" => {
+                    title = v.str_or("title", "")?
+                    if v.opt_field("tags")? is .Some(tags) { c.tags = tags.decode<Vec<u64>>()? }
+                    if !v.bool_or("monitored", true)? { c.id = 0; break }
+                }
+                "tags" => { if mode != "tv" { c.tags = v.decode<Vec<u64>>()? } }
+                "airDateUtc" => { c.date = v.as_str() ?? "" }
+                "digitalRelease" | "physicalRelease" | "releaseDate" | "inCinemas" => {
+                    let rank: u64 = match f.key_str()? { "digitalRelease" => 0, "physicalRelease" => 1, "releaseDate" => 2, _ => 3 }
+                    let date = v.as_str() ?? ""
+                    if rank < priority && !date.is_empty() { priority = rank; c.date = date }
+                }
+                _ => {}
+            }
+        }
+        if mode == "wanted" { c.available = available }
+        if mode == "episodes" && !c.cutoff_checked { continue }
+        if !monitored || c.id == 0 { continue }
+        if (mode == "episodes" || mode == "movies") && (!file || cutoff) { continue }
+        if mode == "episodes" { c.tags = series.tags.clone() }
+        if !title.is_empty() { c.label = "$title S${season}E$number ${c.label}" }
+        items.push(c)
+    }
+    items
+}
+
+priv fn library_page(text: str, mode: str, series: Candidate) -> LibraryPage fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let page = LibraryPage {}
+    if mode == "wanted" || mode == "tv" {
+        page.total = root.field("totalRecords")?.as_u64()?
+        let rows = root.field("records")?
+        page.items = library_rows(mut rows, mode, series)?
+    } else {
+        page.items = library_rows(mut root, mode, series)?
+        page.total = page.items.len()
+    }
+    page
+}
+
+priv fn tag_rules(text: str, a: App, mut unknown: Vec<str>) -> TagRule fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let rows = std.json.Cursor.new(bytes)
+    let labels = Map.new<str, u64>()
+    while rows.next_elem()? is .Some(row) {
+        labels.insert(std.text.lower(row.field("label")?.as_str()?), row.field("id")?.as_u64()?)
+    }
+    let rule = TagRule { required: !a.only_tags.is_empty() }
+    for name in a.only_tags {
+        if labels.get_cloned(name) is .Some(n) { rule.only.push(n) } else { unknown.push(name.clone()) }
+    }
+    for name in a.skip_tags {
+        if labels.get_cloned(name) is .Some(n) { rule.skip.push(n) } else { unknown.push(name.clone()) }
+    }
+    rule
+}
+
+priv fn queue_ids(text: str, tv: bool, mut ids: Set<u64>) -> u64 fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let rows = root.field("records")?
+    while rows.next_elem()? is .Some(row) {
+        let id = row.u64_or(if tv { "episodeId" } else { "movieId" }, 0)?
+        if id > 0 { ids.insert(id) }
+    }
+    root.field("totalRecords")?.as_u64()?
+}

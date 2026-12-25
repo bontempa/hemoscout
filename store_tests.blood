@@ -1,0 +1,45 @@
+namespace hemoscout
+
+test "corrupt lines charge caps, shadow searches never mask live reservations" {
+    let a = App { name: "r", kind: "radarr", live: true }
+    let s = Search { app: "r", kind: "missing", item: 1, at: 100 }
+    let text = "${std.json.encode(s)}\nbad\n"
+    let book = parse_ledger(text, 101)
+    s.live = false
+    s.at = 102
+    remember(mut book, s, 102)
+    assert hour_used(book, a, "missing", 3699) == 2
+    assert hour_used(book, a, "missing", 3700) == 1
+    assert latest_search(book, a, "missing", 1) == .Some(100)
+    a.live = false
+    assert hour_used(book, a, "missing", 3699) == 3
+    assert latest_search(book, a, "missing", 1) == .Some(102)
+}
+
+test "a damaged line stops charging caps after an hour" {
+    let a = App { name: "r", kind: "radarr" }
+    let book = parse_ledger("bad\n", 101)
+    assert book.unmarked && hour_used(book, a, "missing", 3700) == 1
+    assert hour_used(book, a, "missing", 3701) == 0
+    let mark = std.json.encode(Search { at: 101, app: "-", kind: "damaged", item: 0 })
+    assert hour_used(parse_ledger("$mark\n", 3700), a, "missing", 3700) == 1
+    let later = parse_ledger("$mark\n", 3701)
+    assert !later.unmarked && hour_used(later, a, "missing", 3701) == 0
+}
+
+test "independent opens cannot share the engine lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let tmp = std.test.TempDir.new()?
+        defer tmp.close_quiet()
+        let fd = take_lock(tmp.path(), 0)?
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            let second = take_lock(tmp.path(), 0)?
+            std.sys.Fs.close_quiet(move second)
+            assert false
+        } catch {
+            Problem { message, .. } => { assert message == "another run is active" }
+            std.sys.IoError { .. } => { assert false }
+        }
+    }
+}

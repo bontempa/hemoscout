@@ -1,6 +1,333 @@
-/// One search cycle for one app. Owned by the engine worker.
+/// One locked search cycle. Even failed commands retain their reservations.
 namespace hemoscout
 
-priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
-priv fn import_searches(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
-priv fn print_status(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
+struct Cycle {
+    dir: str
+    trigger: str
+    id: str
+    status: AppStatus
+    dry: bool
+    book: Ledger = Ledger {}
+    rule: TagRule = TagRule {}
+    queue_loaded: bool = false
+    queued: Set<u64> = Set.new()
+    sent: Set<u64> = Set.new()
+    unmet: Set<u64> = Set.new()
+    cutoff_pages: Set<u64> = Set.new()
+    waiting: Vec<Waiting> = []
+    failed: u64 = 0
+    consecutive: u64 = 0
+    skipped: str = ""
+}
+
+priv fn cycle_event(c: Cycle, kind: str, action: str, item: Candidate, reason: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let e = Event { at: now_seconds(), app: c.status.app.clone(), kind: kind.clone(), action: action.clone(), item: item.id, label: item.label.clone(), reason: reason.clone(), cycle: c.id.clone(), trigger: c.trigger.clone() }
+    append_event(c.dir, e)?
+    let detail = if item.id == 0 { "" } else { " #${item.id} ${std.json.encode(item.label)}" }
+    emit("${e.app} $kind $action$detail $reason\n")
+}
+
+priv fn app_get(a: App, key: str, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    call_app(a, key, "GET", path, "", 30)?
+}
+
+priv fn load_queue(a: App, key: str, mut ids: Set<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let page: u64 = 1
+    while page <= 10000 {
+        let text = app_get(a, key, "/queue?page=$page&pageSize=100")?
+        let total = queue_ids(text, a.kind == "sonarr", mut ids) ?? fail Problem { message: "invalid queue" }
+        if page * 100 >= total { return }
+        page += 1
+    }
+    fail Problem { message: "queue too large" }
+}
+
+priv fn record_skip(mut c: Cycle, item: Candidate, kind: str, why: Decision) {
+    match why.reason {
+        "cooldown" => { c.status.waiting += 1 }
+        "unreleased" => { c.status.unreleased += 1 }
+        "hourly cap" | "batch" => { c.status.ready += 1 }
+        _ => {}
+    }
+    if c.waiting.len() < 2000 {
+        c.waiting.push(Waiting { item: item.id, label: item.label.clone(), kind: kind.clone(), reason: why.reason.clone(), until: why.until })
+    }
+}
+
+priv fn command_body(tv: bool, id: u64) -> str {
+    if tv { "{\"name\":\"EpisodeSearch\",\"episodeIds\":[$id]}" }
+    else { "{\"name\":\"MoviesSearch\",\"movieIds\":[$id]}" }
+}
+
+priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let s = Search { at: now_seconds(), app: a.name.clone(), kind: kind.clone(), item: item.id, live: a.live }
+    if !c.dry {
+        // A torn final line must not swallow the next reservation. Do not
+        // replace a read-only journal by compacting before the first append.
+        let line = std.json.encode(s)
+        append_line(c.dir, "searches.jsonl", if c.book.partial { "\n$line" } else { line })?
+        c.book.partial = false
+        remember(mut c.book, s, s.at)
+    }
+    c.sent.insert(item.id)
+    if c.dry || !a.live {
+        cycle_event(c, kind, "would-search", item, "")?
+        return
+    }
+    let body = command_body(a.kind == "sonarr", item.id)
+    match try call_app(a, key, "POST", "/command", body, 30) {
+        .Ok(_) => {
+            c.consecutive = 0
+            cycle_event(c, kind, "searched", item, "")?
+        }
+        .Err(e) => {
+            c.failed += 1
+            c.consecutive += 1
+            cycle_event(c, kind, "error", item, e.message)?
+            if c.consecutive >= 2 { fail Problem { message: "two consecutive search failures" } }
+        }
+    }
+}
+
+struct Budget {
+    pass: Pass
+    kind: str
+    hour: u64
+    sent: u64 = 0
+}
+
+priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    for item in items {
+        if budget.kind == "upgrade" && c.unmet.contains(item.id) { continue }
+        if c.sent.contains(item.id) { continue }
+        let last = latest_search(c.book, a, budget.kind, item.id)
+        let why = decide(a, c.rule, item, budget.kind, budget.pass, now_seconds(), last, budget.hour, budget.sent)
+        if !why.reason.is_empty() { record_skip(mut c, item, budget.kind, why); continue }
+        if !c.queue_loaded {
+            c.queue_loaded = true
+            if (try load_queue(a, key, mut c.queued)) is .Err(_) {
+                cycle_event(c, "cycle", "info", Candidate { id: 0 }, "download queue unreadable")?
+            }
+        }
+        if c.queued.contains(item.id) { record_skip(mut c, item, budget.kind, Decision { reason: "in queue" }); continue }
+        dispatch(mut c, a, key, item, budget.kind)?
+        budget.hour += 1
+        budget.sent += 1
+    }
+}
+
+priv fn configured_app(r: Rules, name: str) -> App fails { Usage } {
+    for a in r.apps { if a.name == name { return a.clone() } }
+    fail Usage { message: "unknown app $name" }
+}
+
+priv fn import_searches(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
+    state_dir(o.state)?
+    let lock = take_lock(o.state, 60)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let now = now_seconds()
+    let book = read_ledger(o.state, now)?
+    let text = std.sys.Fs.read_text(o.args[0]) ?? fail Problem { message: "cannot read import file" }
+    let added = Set.new<str>()
+    let n: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        if line.trim().is_empty() { continue }
+        let s = std.json.decode<Search>(line) ?? fail Usage { message: "line $n: invalid search" }
+        if !search_kind(s.kind) || s.item == 0 { fail Usage { message: "line $n: invalid search kind or item" } }
+        let _ = configured_app(r, s.app)?
+        s.live = true
+        let k = ledger_key(s.app, s.kind, s.item, true)
+        if book.latest.get_view(k) is .Some(prev) { if prev.at >= s.at { continue } }
+        remember(mut book, s, now)
+        added.insert(k)
+    }
+    if added.len() > 0 { compact_ledger(o.state, book, true)? }
+    emit("${added.len()} searches added\n")
+    0
+}
+
+priv fn print_status(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let statuses: Vec<AppStatus> = []
+    if !o.json { emit("App\tType\tMode\tStatus\tMissing\tCutoff\tWaiting\tReady\tLast hour\n") }
+    for a in r.apps {
+        let file = "${o.state}/status-${a.name}.json"
+        let raw = std.sys.Fs.read_text(file) ?? ""
+        let s = std.json.decode<AppStatus>(raw) ?? AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live }
+        s.live = a.live
+        s.paused = paused_app(o.state, a.name)?
+        if !o.json {
+            let mode = if s.live { "live" } else { "preview" }
+            let state = if s.paused { "paused" } else if s.checked == 0 { "never" } else if s.ok { "ok" } else { "error" }
+            emit("${a.name}\t${a.kind}\t$mode\t$state\t${s.missing}\t${s.cutoff}\t${s.waiting}\t${s.ready}\t${s.searched_hour}\n")
+        }
+        statuses.push(s)
+    }
+    if o.json { emit("${std.json.encode(statuses)}\n") }
+    0
+}
+
+priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Usage, Problem, std.sys.IoError } {
+    let a = configured_app(r, o.args[0])?
+    state_dir(o.state)?
+    let lock = take_lock(o.state, 60)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let paused = paused_app(o.state, a.name)?
+    if o.scheduled && paused { return 0 }
+    let start = now_seconds()
+    let status = AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live, paused }
+    let c = Cycle { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, id: "${a.name}-${std.time.wall_ns()}", dry: o.dry, status }
+    let rng = std.rand.seeded(std.rand.below(4294967296) ?? start)
+    try {
+        c.book = read_ledger(c.dir, start)?
+        search_cycle(mut c, a, o.scheduled, mut rng)?
+        if !c.dry && c.skipped.is_empty() { compact_ledger(c.dir, c.book, false)? }
+        c.status.ok = true
+    } catch {
+        Problem { message, .. } => { c.status.error = message }
+        std.sys.IoError { kind, .. } => { c.status.error = kind.message() }
+    }
+    let now = now_seconds()
+    c.status.checked = now
+    for s in c.book.latest.values_view() { count_search(mut c.status, s, now) }
+    for s in c.book.repeats { count_search(mut c.status, s, now) }
+    let verb = if c.dry || !a.live { "would search" } else { "searched" }
+    let summary = "${c.sent.len() - c.failed} $verb, ${c.status.waiting} waiting, ${c.status.ready} ready, ${c.status.unreleased} unreleased"
+    let action = if !c.status.ok { "error" } else if !c.skipped.is_empty() { "skipped" } else { "done" }
+    let reason = if !c.status.ok { "${c.status.error}: $summary" } else if !c.skipped.is_empty() { c.skipped.clone() } else { summary }
+    replace_file("${c.dir}/status-${a.name}.json", std.json.encode(c.status))?
+    replace_file("${c.dir}/waiting-${a.name}.json", std.json.encode(c.waiting))?
+    cycle_event(c, "cycle", action, Candidate { id: 0 }, reason)?
+    compact_events(c.dir, now)?
+    if c.status.ok { 0 } else { 1 }
+}
+
+priv fn fetch_items(a: App, key: str, path: str, mode: str, series: Candidate) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let text = app_get(a, key, path)?
+    library_page(text, mode, series) ?? fail Problem { message: "invalid $mode reply" }
+}
+
+priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let tv = a.kind == "sonarr"
+    let sort = if tv { "includeSeries=true&sortKey=episodes.airDateUtc" } else { "sortKey=movieMetadata.sortTitle" }
+    let path = "/wanted/$kind?page=$page&pageSize=50&monitored=true&sortDirection=ascending&$sort"
+    fetch_items(a, key, path, if tv { "tv" } else { "wanted" }, Candidate { id: 0 })?
+}
+
+priv fn exhausted(b: Budget) -> bool { b.sent >= b.pass.batch || (b.pass.cap > 0 && b.hour >= b.pass.cap) }
+
+priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if !p.on { return }
+    let first = wanted_page(a, key, kind, 1)?
+    if kind == "missing" { c.status.missing = first.total } else { c.status.cutoff = first.total }
+    if kind == "cutoff" && a.kind == "radarr" { note_cutoff(mut c, first.items, 1) }
+    let budget = Budget { pass: p.clone(), kind: kind.clone(), hour: hour_used(c.book, a, kind, now_seconds()) }
+    let pages = page_order(first.total, a.random, mut rng)
+    let read: u64 = 1
+    let seen: u64 = 0
+    for page in pages {
+        if seen >= 500 || (read >= 10 && page != 1) { break }
+        let items = if page == 1 { first.items.clone() } else {
+            read += 1
+            wanted_page(a, key, kind, page)?.items
+        }
+        if kind == "cutoff" && a.kind == "radarr" && page != 1 { note_cutoff(mut c, items, page) }
+        if a.random { rng.shuffle(mut items) }
+        while items.len() > 500 - seen { let _ = items.pop() ?? break }
+        seen += items.len()
+        consider(mut c, a, key, mut budget, items)?
+        if exhausted(budget) { break }
+    }
+}
+
+priv fn note_cutoff(mut c: Cycle, items: Vec<Candidate>, page: u64) {
+    c.cutoff_pages.insert(page)
+    for item in items { c.unmet.insert(item.id) }
+}
+
+/// Some versions omit the per-file cutoff flag. Complete the bounded list
+/// only when necessary, reusing pages fetched by the cutoff pass.
+priv fn check_movies(mut c: Cycle, a: App, key: str, movies: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    for item in movies {
+        if item.cutoff_checked { continue }
+        let page: u64 = 1
+        while page == 1 || (page - 1) * 50 < c.status.cutoff {
+            if page > 10 { break }
+            if !c.cutoff_pages.contains(page) {
+                let rows = wanted_page(a, key, "cutoff", page)?
+                c.status.cutoff = rows.total
+                note_cutoff(mut c, rows.items, page)
+            }
+            page += 1
+        }
+        if c.unmet.len() < c.status.cutoff {
+            for movie in movies { if !movie.cutoff_checked { c.unmet.insert(movie.id) } }
+        }
+        break
+    }
+}
+
+priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if !a.upgrade.on { return }
+    let budget = Budget { pass: a.upgrade.clone(), kind: "upgrade", hour: hour_used(c.book, a, "upgrade", now_seconds()) }
+    // Moving on while the cap is used up would skip the same shows every time.
+    if exhausted(budget) { return }
+    let empty = Candidate { id: 0 }
+    if a.kind == "radarr" {
+        let movies = fetch_items(a, key, "/movie", "movies", empty)?.items
+        check_movies(mut c, a, key, movies)?
+        if a.random { rng.shuffle(mut movies) }
+        consider(mut c, a, key, mut budget, movies)?
+        return
+    }
+    let shows = fetch_items(a, key, "/series", "series", empty)?.items
+    if shows.is_empty() { return }
+    let file = "${c.dir}/rotation-${a.name}.json"
+    let raw = std.sys.Fs.read_text(file) ?? "0"
+    let pos = (std.json.decode<u64>(raw) ?? 0) % shows.len()
+    let scanned: u64 = 0
+    while scanned < a.series_window && scanned < shows.len() {
+        let show = shows[pos].clone()
+        pos = (pos + 1) % shows.len()
+        scanned += 1
+        if !tags_allow(c.rule, show.tags) { continue }
+        let path = "/episode?seriesId=${show.id}&includeEpisodeFile=true"
+        let episodes = fetch_items(a, key, path, "episodes", show)?.items
+        if a.random { rng.shuffle(mut episodes) }
+        consider(mut c, a, key, mut budget, episodes)?
+        if exhausted(budget) { break }
+    }
+    if !c.dry { replace_file(file, "$pos")? }
+}
+
+priv fn queue_size(a: App, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let bytes = std.bytes.of_str(app_get(a, key, "/queue?page=1&pageSize=1")?)
+    let root = std.json.Cursor.new(bytes)
+    let count = root.field("totalRecords") ?? fail Problem { message: "queue unreadable" }
+    count.as_u64() ?? fail Problem { message: "queue unreadable" }
+}
+
+priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if scheduled && !a.hours.is_empty() {
+        let wall = std.sys.Clock.wall()
+        let secs = wall.ns / 1000000000 + std.sys.Clock.zone_offset(wall)?
+        if !within_hours(a.hours, (secs.to_u64() / 60) % 1440) { c.skipped = "outside search hours"; return }
+    }
+    let key = read_key(a.key_file)?
+    let bytes = std.bytes.of_str(app_get(a, key, "/system/status")?)
+    let system = std.json.Cursor.new(bytes)
+    c.status.version = system.str_or("version", "") ?? fail Problem { message: "invalid system status" }
+    if a.queue_limit > 0 {
+        let n = queue_size(a, key) ?? 0
+        if n >= a.queue_limit { c.skipped = "download queue $n/${a.queue_limit}"; return }
+    }
+    if !a.only_tags.is_empty() || !a.skip_tags.is_empty() {
+        let unknown: Vec<str> = []
+        c.rule = tag_rules(app_get(a, key, "/tag")?, a, mut unknown) ?? fail Problem { message: "invalid tags" }
+        if !unknown.is_empty() { cycle_event(c, "cycle", "info", Candidate { id: 0 }, "unknown tags: ${std.json.encode(unknown)}")? }
+    }
+    wanted_pass(mut c, a, key, a.missing, "missing", mut rng)?
+    wanted_pass(mut c, a, key, a.cutoff, "cutoff", mut rng)?
+    upgrade_pass(mut c, a, key, mut rng)?
+    if c.failed > 0 { fail Problem { message: "${c.failed} search commands failed" } }
+}

@@ -1,0 +1,6 @@
+namespace hemoscout
+
+test "single item search commands" {
+    assert command_body(true, 7) == "{\"name\":\"EpisodeSearch\",\"episodeIds\":[7]}"
+    assert command_body(false, 19) == "{\"name\":\"MoviesSearch\",\"movieIds\":[19]}"
+}

@@ -1,0 +1,87 @@
+/// Selection has no clock, filesystem or transport. Callers supply time and random seed.
+namespace hemoscout
+
+struct Candidate {
+    id: u64
+    label: str = ""
+    tags: Vec<u64> = []
+    date: str = ""
+    available: bool = true
+    cutoff_checked: bool = false
+}
+
+struct TagRule {
+    required: bool = false
+    only: Vec<u64> = []
+    skip: Vec<u64> = []
+}
+
+@derive(std.Json)
+struct Waiting {
+    item: u64
+    label: str
+    kind: str
+    reason: str
+    until: u64 = 0
+}
+
+struct Decision {
+    reason: str = ""
+    until: u64 = 0
+}
+
+priv fn tags_allow(rule: TagRule, tags: Vec<u64>) -> bool {
+    let allowed = !rule.required
+    for id in tags {
+        if rule.skip.contains(id) { return false }
+        if rule.only.contains(id) { allowed = true }
+    }
+    allowed
+}
+
+priv fn release_time(date: str) -> u64 {
+    if date.is_empty() { return 0 }
+    let iso = if date.len() == 10 { "${date}T00:00:00Z" } else { date.clone() }
+    let stamp = std.time.parse_rfc3339(iso) ?? return 9999999999
+    if stamp.ns <= 0 { return 0 }
+    (stamp.ns / 1000000000).to_u64()
+}
+
+priv fn recent(at: u64, now: u64, interval: u64) -> bool {
+    at > now || now - at < interval
+}
+
+priv fn decide(a: App, rule: TagRule, c: Candidate, kind: str, p: Pass, now: u64, last: Option<u64>, hour: u64, sent: u64) -> Decision {
+    if !tags_allow(rule, c.tags) { return Decision { reason: "tags" } }
+    let period = p.cooldown_days * 86400
+    let ready: u64 = 0
+    if kind == "missing" {
+        let release = release_time(c.date)
+        if !c.available || release > now { return Decision { reason: "unreleased", until: release } }
+        if release > 0 {
+            ready = release + a.grace_hours * 3600
+            if now < ready { return Decision { reason: "grace", until: ready } }
+            if now - ready < a.hot_window_hours * 3600 { period = a.hot_every_hours * 3600 }
+        }
+    }
+    if last is .Some(at) {
+        if at >= ready && recent(at, now, period) {
+            let end = if at > 18446744073709551615 - period { at } else { at + period }
+            return Decision { reason: "cooldown", until: end }
+        }
+    }
+    if p.cap > 0 && hour >= p.cap { return Decision { reason: "hourly cap" } }
+    if sent >= p.batch { return Decision { reason: "batch" } }
+    Decision {}
+}
+
+priv fn page_order(total: u64, random: bool, mut rng: std.rand.Rng) -> Vec<u64> {
+    let pages = total / 50 + if total % 50 > 0 { 1 } else { 0 }
+    let order: Vec<u64> = []
+    if pages == 0 { return order }
+    let start = if random { rng.below(pages) } else { 0 }
+    while order.len() < 10 && order.len() < pages {
+        order.push((start + order.len()) % pages + 1)
+    }
+    order
+}

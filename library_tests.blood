@@ -1,0 +1,21 @@
+namespace hemoscout
+
+test "movie release priority independent of field order" {
+    let text = """
+        {"totalRecords":52,"records":[{"id":7,"isAvailable":true,"inCinemas":"2024-02-01","digitalRelease":"2025-01-01","physicalRelease":"2024-08-01"},{"id":4}]}
+        """
+    let page = library_page(text, "wanted", Candidate { id: 0 })?
+    assert page.total == 52 && page.items.len() == 2
+    assert page.items[0].date == "2025-01-01" && page.items[0].available
+    assert !page.items[1].available
+}
+
+test "only monitored files meeting cutoff, inherited series tags" {
+    let text = """
+        [{"id":3,"hasFile":true,"monitored":true,"episodeFile":{"qualityCutoffNotMet":true}},
+         {"id":4,"hasFile":true,"monitored":true,"episodeFile":{"qualityCutoffNotMet":false}},
+         {"id":5,"hasFile":true,"monitored":false,"episodeFile":{"qualityCutoffNotMet":false}}]
+        """
+    let page = library_page(text, "episodes", Candidate { id: 1, label: "Series", tags: [7] })?
+    assert page.items.len() == 1 && page.items[0].id == 4 && page.items[0].tags.contains(7)
+}
