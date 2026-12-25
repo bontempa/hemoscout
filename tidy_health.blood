@@ -1,0 +1,229 @@
+/// Classify health messages independently of polling and restart mechanics.
+namespace hemoscout
+
+struct HealthPolicy {
+    ignore: Vec<str>
+    clients: Vec<str>
+    indexer: str
+    quiet: str
+    reset: bool
+}
+
+struct HealthPlan { warnings: Vec<str> = [], failures: Vec<str> = [] }
+
+priv fn health_policy(r: Rules) -> HealthPolicy {
+    let defaults = "unable to communicate with|download clients are unavailable due to failures"
+    HealthPolicy {
+        ignore: tidy_parts(std.text.lower(tidy_setting(r, "health", "ignore", ""))),
+        clients: tidy_parts(std.text.lower(tidy_setting(r, "health", "client_messages", defaults))),
+        indexer: tidy_setting(r, "health", "indexer_message", "unavailable due to failures"),
+        quiet: tidy_setting(r, "health", "quiet", ""),
+        reset: tidy_setting(r, "health", "reset_indexers", "no") == "yes"
+    }
+}
+
+priv fn health_unmuted(message: str, ignore: Vec<str>) -> str {
+    let low = std.text.lower(message)
+    if low.contains("unavailable") && message.contains(": ") {
+        let pos = message.find(": ") ?? return message.clone()
+        let tail = message[pos + 2..].clone()
+        let keep: Vec<str> = []
+        let removed = false
+        for raw in tail.split(",") {
+            let name = raw.trim().clone()
+            if name.is_empty() { continue }
+            let muted = false
+            for part in ignore { if std.text.lower(name).starts_with(part) { muted = true } }
+            if muted { removed = true } else { keep.push(name.clone()) }
+        }
+        if removed {
+            if keep.is_empty() { return "" }
+            let rest = std.text.join(keep, ", ")
+            return "${message[0..pos]}: $rest"
+        }
+    } else {
+        for part in ignore { if low.contains(part) { return "" } }
+    }
+    message.clone()
+}
+
+priv fn health_decision(p: HealthPolicy, messages: Vec<str>, quiet: bool) -> HealthPlan {
+    let plan = HealthPlan {}
+    for raw in messages {
+        let m = health_unmuted(raw, p.ignore)
+        if m.is_empty() { continue }
+        let low = std.text.lower(m)
+        let client = low.contains("download client")
+        for snippet in p.clients { if low.contains(snippet) { client = true } }
+        if quiet && client { continue }
+        if !client && m.contains(p.indexer) && low.contains("indexer") {
+            if !quiet { plan.failures.push(m.clone()) }
+        } else { plan.warnings.push(m.clone()) }
+    }
+    plan
+}
+
+priv fn health_quiet(p: HealthPolicy) -> bool needs { std.sys.Clock } {
+    if p.quiet.is_empty() { return false }
+    let local = std.time.local(std.sys.Clock.wall()) ?? return true
+    within_hours(p.quiet, local.time.hour.to_u64() * 60 + local.time.minute.to_u64())
+}
+
+priv fn health_read(a: App, key: str) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let raw = if a.kind == "prowlarr" { call_prowlarr(a, key)? } else { call_app(a, key, "GET", "/health", "", 20)? }
+    let bad = Problem { message: "invalid health reply" }
+    let rows = std.json.Value.parse(raw) ?? fail bad
+    if !rows.is_array() { fail bad }
+    let messages: Vec<str> = []
+    for i in 0..rows.len() {
+        let message = tidy_str(tidy_at(rows, i), "message")
+        if message.is_empty() { fail bad }
+        messages.push(message.clone())
+    }
+    messages
+}
+
+priv fn health_docker(program: str, action: str, name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = [action.clone(), name.clone()]
+    cmd.timeout_ns = 90000000000
+    let _ = std.sys.Process.run(cmd) ?? return false
+    true
+}
+
+/// Abort and reap a stalled write before restarting the app. No shell and no SQL from settings.
+priv fn health_update(program: str, database: str, signals: std.sys.SignalWatcher, mut interrupted: bool) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let cmd = std.sys.command(program)
+    cmd.args = [database.clone(), "UPDATE IndexerStatus SET DisabledTill=NULL, MostRecentFailure=NULL, EscalationLevel=0"]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts) ?? return false
+    let end = std.sys.Clock.now() + 120000000000
+    while std.sys.Clock.now() < end {
+        if (std.sys.Signals.try_recv(signals) ?? .Some(.Term)) is .Some(_) { interrupted = true; break }
+        if (child.wait_within(100000000) ?? .None) is .Some(status) {
+            let _ = std.sys.IoChild.wait(move child) ?? return false
+            return status == .Code(0)
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    false
+}
+
+priv fn health_reset(mut t: TidyRun, name: str, container: str, database: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let docker = std.sys.which("docker", .BinaryOnly) ?? fail Problem { message: "docker not found on PATH" }
+    let sqlite = std.sys.which("sqlite3", .BinaryOnly) ?? fail Problem { message: "sqlite3 not found on PATH" }
+    if container.starts_with("-") || !database.starts_with("/") { fail Problem { message: "invalid container or database path" } }
+    let file = std.sys.Fs.stat(database) ?? fail Problem { message: "database not found" }
+    if file.kind != .File { fail Problem { message: "database is not a regular file" } }
+    t.state.marks.push(TidyMark { key: name.clone(), at: now_seconds() })
+    // Reserve before stop. All exits after stop go through start, including a failed stop.
+    tidy_save(t)?
+    let watcher = std.sys.Signals.open([.Term, .Int, .Hup, .Quit]) ?? fail Problem { message: "cannot guard restart" }
+    let stopped = health_docker(docker, "stop", container)
+    let updated = false
+    if stopped {
+        if (std.sys.Signals.wait(watcher, .Some(2000000000)) ?? .Some(.Term)) is .Some(_) { t.interrupted = true }
+        if !t.interrupted { updated = health_update(sqlite, database, watcher, mut t.interrupted) }
+    }
+    let started = health_docker(docker, "start", container)
+    if (std.sys.Signals.try_recv(watcher) ?? .Some(.Term)) is .Some(_) { t.interrupted = true }
+    std.sys.Signals.close(move watcher)?
+    if !started { fail Problem { message: "docker start failed; check container immediately" } }
+    if !stopped { fail Problem { message: "docker stop failed" } }
+    if t.interrupted { fail Problem { message: "reset interrupted" } }
+    if !updated { fail Problem { message: "sqlite3 update failed" } }
+}
+
+priv fn health_verify(a: App, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    for _ in 0..12 {
+        if (try health_read(a, key)) is .Ok(messages) {
+            if messages.is_empty() { return }
+            fail Problem { message: "warning persists after restart" }
+        }
+        std.time.sleep(std.time.seconds(5))
+    }
+    fail Problem { message: "no answer after restart" }
+}
+
+priv fn health_app(mut t: TidyRun, r: Rules, a: App, p: HealthPolicy) needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let key = read_key(a.key_file) catch { Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")?; return } }
+    let messages = health_read(a, key) catch { Problem { message, .. } => { tidy_warning(mut t, a.name, "health unavailable: $message", tidy_unavailable(message))?; return } }
+    let plan = health_decision(p, messages, health_quiet(p))
+    for m in plan.warnings { tidy_warning(mut t, a.name, m, "warning")? }
+    if plan.failures.is_empty() { return }
+    let container = tidy_setting(r, "health", "container.${a.name}", "")
+    let database = tidy_setting(r, "health", "database.${a.name}", "")
+    let count: u64 = 0
+    for mark in t.state.marks { if mark.key == a.name { count += 1 } }
+    if !p.reset || container.is_empty() || database.is_empty() || count >= 2 || !t.state.live {
+        let suffix = if count >= 2 { " (reset limit reached)" } else { "" }
+        for m in plan.failures { tidy_warning(mut t, a.name, "$m$suffix", "warning")? }
+        if p.reset && count < 2 && !container.is_empty() && !database.is_empty() { tidy_action(mut t, a.name, 0, "", "reset indexers")? }
+        return
+    }
+    if health_quiet(p) { return }
+    try {
+        health_reset(mut t, a.name, container, database)?
+        health_verify(a, key)?
+    } catch {
+        Problem { message, .. } => { tidy_warning(mut t, a.name, "reset failed: $message", "hard")?; return }
+        _ => ?
+    }
+    tidy_action(mut t, a.name, 0, "", "reset indexers")?
+}
+
+priv fn tidy_health(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let policy = health_policy(r)
+    let recent: Vec<TidyMark> = []
+    for m in t.state.marks { if t.state.checked < m.at || t.state.checked - m.at < 86400 { recent.push(m.clone()) } }
+    t.state.marks = move recent
+    for a in apps {
+        health_app(mut t, r, a, policy)?
+        if t.interrupted { break }
+    }
+}
+
+/// Temporary v1 variant; remove once call_app selects the API by kind.
+priv fn call_prowlarr(a: App, key: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let t = target(a.url)?
+    let seconds: u64 = 20
+    let addr = socket_address(t)?
+    let gone = Problem { message: "no answer from ${a.name}" }
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail gone
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? fail gone
+    let poll = std.sys.Poll.open() ?? fail gone
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? fail gone
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("GET ${t.base}/api/v1/health HTTP/1.0\r\nHost: ${t.host}:${t.port}\r\nX-Api-Key: $key\r\nAccept: application/json\r\nConnection: close\r\n")
+    tx.push_str("\r\n")
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Problem { message: "${a.name} took too long" } }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? fail gone
+        if events.is_empty() { continue }
+        if sent < tx.len() {
+            match try std.sys.Net.send_from(fd, tx, sent) {
+                .Ok(n) => { sent += n }
+                .Err(e) => { if e.kind != .WouldBlock { fail gone } }
+            }
+            if sent == tx.len() { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail gone }
+            continue
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 262144) {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(e) => { if e.kind != .WouldBlock { fail gone } }
+        }
+        if rx.len() > REPLY_LIMIT { fail Problem { message: "reply from ${a.name} is too large" } }
+    }
+    reply_text(rx.view_of())?
+}

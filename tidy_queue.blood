@@ -1,0 +1,252 @@
+/// First classify a completed record, then ask for evidence only when needed.
+namespace hemoscout
+
+struct QueuePolicy {
+    remove: Vec<str>
+    gated: Vec<str>
+    block: Vec<str>
+    by_id: bool
+    marker: str
+}
+
+priv fn queue_policy(r: Rules, kind: str) -> QueuePolicy {
+    let remove = tidy_setting(r, "queue", "remove", "")
+    let extra = tidy_setting(r, "queue", "remove.$kind", "")
+    QueuePolicy {
+        remove: tidy_parts("$remove|$extra"),
+        gated: tidy_parts(tidy_setting(r, "queue", "remove_if_file", "")),
+        block: tidy_parts(tidy_setting(r, "queue", "blocklist", "")),
+        by_id: tidy_setting(r, "queue", "import_by_id", "no") == "yes",
+        marker: tidy_setting(r, "queue", "id_message", "matched to series by ID")
+    }
+}
+
+priv fn queue_messages(row: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let groups = tidy_field(row, "statusMessages")
+    for i in 0..groups.len() {
+        let messages = tidy_field(tidy_at(groups, i), "messages")
+        for j in 0..messages.len() { out.push(tidy_at(messages, j).as_str() ?? continue) }
+    }
+    out
+}
+
+priv fn queue_matches(messages: Vec<str>, patterns: Vec<str>) -> bool {
+    for message in messages { for p in patterns { if message.contains(p) { return true } } }
+    false
+}
+
+priv fn queue_decision(kind: str, policy: QueuePolicy, row: std.json.Value, messages: Vec<str>) -> str {
+    if tidy_str(row, "status") != "completed" { return "" }
+    if tidy_num(row, "id") == 0 { return "review" }
+    if queue_matches(messages, policy.remove) { return "remove" }
+    if kind == "radarr" {
+        if queue_matches(messages, policy.block) { return "blocklist" }
+        if queue_matches(messages, policy.gated) { return "verify file" }
+    }
+    if kind == "sonarr" && policy.by_id && queue_matches(messages, [policy.marker.clone()]) { return "preview" }
+    if words("importBlocked importPending failedPending").contains(tidy_str(row, "trackedDownloadState")) ||
+        words("warning error").contains(tidy_str(row, "trackedDownloadStatus")) { return "review" }
+    ""
+}
+
+priv fn queue_import_allowed(row: std.json.Value, files: std.json.Value, tries: u64) -> bool {
+    if tries >= 2 || !files.is_array() || files.len() != 1 || tidy_str(row, "downloadId").is_empty() { return false }
+    let file = tidy_at(files, 0)
+    let rejects = tidy_field(file, "rejections")
+    let eps = tidy_field(file, "episodes")
+    if !rejects.is_null() && (!rejects.is_array() || rejects.len() != 0) { return false }
+    !tidy_str(file, "path").is_empty() && tidy_num(row, "seriesId") != 0 && tidy_num(row, "episodeId") != 0 &&
+        tidy_num(tidy_field(file, "series"), "id") == tidy_num(row, "seriesId") && eps.is_array() && eps.len() == 1 && tidy_num(tidy_at(eps, 0), "id") == tidy_num(row, "episodeId")
+}
+
+priv fn queue_fetch(a: App, key: str) -> Vec<std.json.Value> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let flag = if a.kind == "radarr" { "includeUnknownMovieItems" } else { "includeUnknownSeriesItems" }
+    let rows: Vec<std.json.Value> = []
+    let bad = Problem { message: "incomplete queue" }
+    for page in 1..21 {
+        let data = tidy_get(a, key, "/queue?page=$page&pageSize=100&$flag=true")?
+        let records = tidy_field(data, "records")
+        if !records.is_array() { fail bad }
+        for i in 0..records.len() {
+            let row = tidy_at(records, i)
+            if !row.is_object() { fail bad }
+            rows.push(move row)
+        }
+        if tidy_field(data, "totalRecords").as_u64() is .Some(total) {
+            if rows.len() >= total { return rows }
+            if records.len() == 0 { fail bad }
+        } else if records.len() < 100 { return rows }
+    }
+    fail bad
+}
+
+priv fn queue_preview(a: App, key: str, row: std.json.Value) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let dl = tidy_str(row, "downloadId")
+    let folder = tidy_str(row, "outputPath")
+    if dl.is_empty() || (a.kind == "radarr" && folder.is_empty()) { return .Null }
+    let path = "/manualimport?downloadId="
+    std.enc.push_percent(mut path, dl, .Component)
+    path = "$path&filterExistingFiles=false"
+    if !folder.is_empty() {
+        path = "$path&folder="
+        std.enc.push_percent(mut path, folder, .Component)
+    }
+    tidy_get(a, key, path)?
+}
+
+priv fn queue_has_file(a: App, key: str, row: std.json.Value) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let mid = tidy_num(row, "movieId")
+    if mid != 0 {
+        let movie = tidy_field(row, "movie")
+        if tidy_num(movie, "id") != 0 && tidy_num(movie, "id") != mid { return false }
+        if tidy_field(movie, "hasFile").as_bool() is .Some(has) { return has }
+    } else {
+        let files = queue_preview(a, key, row)?
+        if !files.is_array() { return false }
+        for i in 0..files.len() {
+            let found = tidy_num(tidy_field(tidy_at(files, i), "movie"), "id")
+            if found == 0 { continue }
+            if mid != 0 && found != mid { return false }
+            mid = found
+        }
+    }
+    if mid == 0 { return false }
+    let full = tidy_get(a, key, "/movie/$mid")?
+    tidy_num(full, "id") == mid && (tidy_field(full, "hasFile").as_bool() ?? false)
+}
+
+@derive(std.Json)
+struct QueueFile {
+    path: str
+    seriesId: u64
+    episodeIds: Vec<u64>
+    quality: std.json.Value
+    languages: std.json.Value
+    releaseGroup: str
+    downloadId: str
+    indexerFlags: u64
+    releaseType: str
+}
+
+@derive(std.Json)
+struct QueueCommand { name: str = "ManualImport", importMode: str = "auto", files: Vec<QueueFile> }
+
+priv fn queue_import_body(row: std.json.Value, file: std.json.Value) -> str {
+    let languages = tidy_field(file, "languages")
+    let release = tidy_str(file, "releaseType")
+    let f = QueueFile {
+        path: tidy_str(file, "path"), seriesId: tidy_num(row, "seriesId"), episodeIds: [tidy_num(row, "episodeId")],
+        quality: tidy_field(file, "quality"), languages: if languages.is_array() { languages.clone() } else { std.json.Value.parse("[]") ?? .Null },
+        releaseGroup: tidy_str(file, "releaseGroup"), downloadId: tidy_str(row, "downloadId"), indexerFlags: tidy_num(file, "indexerFlags"),
+        releaseType: if release.is_empty() { "singleEpisode" } else { release.clone() }
+    }
+    std.json.encode(QueueCommand { files: [f] })
+}
+
+priv fn queue_wait(a: App, key: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let raw = call_app(a, key, "POST", "/command", body, 60)?
+    let id = tidy_num(std.json.Value.parse(raw) ?? .Null, "id")
+    if id == 0 { fail Problem { message: "import not accepted" } }
+    for _ in 0..24 {
+        let status = tidy_str(tidy_get(a, key, "/command/$id")?, "status")
+        if status == "completed" { return }
+        if words("failed aborted cancelled orphaned").contains(status) { fail Problem { message: "import $status" } }
+        std.time.sleep(std.time.seconds(5))
+    }
+    fail Problem { message: "import still running" }
+}
+
+priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item: ReviewItem, decision: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if decision == "review" { return false }
+    if decision == "verify file" && !queue_has_file(a, key, row)? { return false }
+    if decision == "preview" {
+        let tries: u64 = 0
+        for mark in t.state.marks { if mark.key == item.key { tries += 1 } }
+        if tries >= 2 || tidy_num(row, "seriesId") == 0 || tidy_num(row, "episodeId") == 0 { return false }
+        let files = queue_preview(a, key, row)?
+        if !queue_import_allowed(row, files, tries) { return false }
+        if t.state.live {
+            t.state.marks.push(TidyMark { key: item.key.clone(), at: now_seconds() })
+            tidy_save(t)?
+            queue_wait(a, key, queue_import_body(row, tidy_at(files, 0)))?
+        }
+        tidy_action(mut t, a.name, item.qid, item.title, "import by ID")?
+        return t.state.live
+    }
+    if t.state.live {
+        let block = if decision == "blocklist" { "&blocklist=true" } else { "" }
+        let _ = call_app(a, key, "DELETE", "/queue/${item.qid}?removeFromClient=true&deleteFiles=true$block", "", 60)?
+        if decision == "blocklist" {
+            let mid = tidy_num(row, "movieId")
+            if mid == 0 { mid = tidy_num(tidy_field(row, "movie"), "id") }
+            if mid != 0 {
+                let body = "{\"name\":\"MoviesSearch\",\"movieIds\":[$mid]}"
+                let _ = call_app(a, key, "POST", "/command", body, 60)?
+            } else { tidy_warning(mut t, a.name, "cannot search after blocklist: no movie ID", "error")? }
+        }
+    }
+    tidy_action(mut t, a.name, item.qid, item.title, if decision == "verify file" { "remove duplicate" } else { decision.clone() })?
+    true
+}
+
+priv fn queue_item(a: App, row: std.json.Value, messages: Vec<str>, now: u64) -> ReviewItem {
+    let id = tidy_num(row, "id")
+    let dl = tidy_str(row, "downloadId")
+    if dl.is_empty() { dl = "qid$id" }
+    let first: Vec<str> = []
+    for m in messages { if first.len() < 6 { first.push(m.clone()) } }
+    ReviewItem { key: "${a.name}:$dl", app: a.name.clone(), qid: id, downloadId: dl, title: tidy_str(row, "title"), messages: first, first_seen: now }
+}
+
+priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<ReviewItem>, mut active: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let key = read_key(a.key_file)?
+    let records = queue_fetch(a, key)?
+    let present: Vec<str> = []
+    let deleted: Vec<u64> = []
+    for row in records {
+        if tidy_str(row, "status") != "completed" { continue }
+        let messages = queue_messages(row)
+        let item = queue_item(a, row, messages, t.state.checked)
+        present.push(item.key.clone())
+        let decision = queue_decision(a.kind, policy, row, messages)
+        if decision.is_empty() || deleted.contains(item.qid) { continue }
+        let done = queue_apply(mut t, a, key, row, item, decision) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, "queue ${item.qid}: $message", "error")?; false }
+            _ => ?
+        }
+        if !done {
+            review_observe(mut reviews, item)
+            active.push(item.key.clone())
+        } else if t.state.live && decision != "preview" { deleted.push(item.qid) }
+    }
+    if !deleted.is_empty() {
+        let after = queue_fetch(a, key)?
+        present = []
+        for row in after {
+            if tidy_str(row, "status") != "completed" { continue }
+            let item = queue_item(a, row, queue_messages(row), t.state.checked)
+            present.push(item.key.clone())
+            if deleted.contains(item.qid) {
+                tidy_warning(mut t, a.name, "queue ${item.qid} still present after removal", "error")?
+                review_observe(mut reviews, item)
+            }
+        }
+    }
+    let keep: Vec<ReviewItem> = []
+    for row in reviews { if row.app != a.name || present.contains(row.key.clone()) { keep.push(row.clone()) } }
+    reviews = move keep
+}
+
+priv fn tidy_queue(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let reviews = review_load(t.dir)?
+    let active: Vec<str> = []
+    for a in apps {
+        queue_app(mut t, a, queue_policy(r, a.kind), mut reviews, mut active) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, "queue unavailable: $message", tidy_unavailable(message))? }
+            _ => ?
+        }
+    }
+    review_save(t.dir, reviews)?
+    review_trigger(mut t, r, mut reviews, active)?
+}

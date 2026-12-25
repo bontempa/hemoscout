@@ -1,0 +1,110 @@
+namespace hemoscout
+
+priv fn fixture_row(s: str) -> std.json.Value { std.json.Value.parse(s) ?? .Null }
+
+test "queue marker priority, file and app gates" {
+    let policy = QueuePolicy { remove: ["better copy"], gated: ["verify"], block: ["broken"], by_id: true, marker: "alias" }
+    let done = fixture_row("{\"status\":\"completed\",\"id\":3}")
+    assert queue_decision("radarr", policy, done, ["a better copy", "broken"]) == "remove"
+    assert queue_decision("radarr", policy, done, ["broken", "verify"]) == "blocklist"
+    assert queue_decision("radarr", policy, done, ["verify"]) == "verify file"
+    assert queue_decision("sonarr", policy, done, ["verify", "broken"]) == ""
+    assert queue_decision("sonarr", policy, done, ["alias"]) == "preview"
+    assert queue_decision("radarr", policy, .Null, ["better copy"]) == ""
+    assert queue_decision("radarr", policy, fixture_row("{\"id\":3,\"status\":\"downloading\"}"), ["better copy"]) == ""
+    assert queue_decision("sonarr", policy, fixture_row("{\"status\":\"completed\",\"id\":2,\"trackedDownloadState\":\"importBlocked\"}"), []) == "review"
+}
+
+test "one file, one episode and two import attempts" {
+    let row = fixture_row("{\"seriesId\":4,\"episodeId\":5,\"downloadId\":\"a\"}")
+    let file = "{\"path\":\"/test\",\"series\":{\"id\":4},\"episodes\":[{\"id\":5}],\"rejections\":[]}"
+    assert queue_import_allowed(row, fixture_row("[$file]"), 1)
+    assert !queue_import_allowed(row, fixture_row("[$file]"), 2)
+    assert !queue_import_allowed(row, fixture_row("[$file,$file]"), 0)
+    assert !queue_import_allowed(row, fixture_row("[$file]".replace("[]", "[{}]")), 0)
+    assert !queue_import_allowed(row, fixture_row("[$file]".replace("5", "6")), 0)
+    assert !queue_import_allowed(row, fixture_row("[$file]".replace("4", "6")), 0)
+}
+
+test "a handled review is never due; equal boundaries are due" {
+    let item = queue_item(App { name: "test", kind: "radarr" }, .Null, [], 100)
+    assert !review_due(item, 3699, 3600) && review_due(item, 3700, 3600)
+    item.triggers = 1
+    item.last_trigger = 3700
+    assert !review_due(item, 25299, 3600) && review_due(item, 25300, 3600)
+    item.status = "human"
+    assert !review_due(item, 25300, 3600)
+    item.status = "pending"
+    item.triggers = 2
+    assert !review_due(item, 25300, 3600)
+}
+
+test "remove muted providers individually and never reset download clients" {
+    let p = health_policy(Rules {})
+    p.ignore = ["alpha"]
+    let prefix = "Indexers unavailable due to failures: "
+    let client = "Download clients are unavailable due to failures: Beta"
+    let messages: Vec<str> = ["${prefix}Alpha (test), Beta", "${prefix}Alpha", client.clone(), "disk space"]
+    let plan = health_decision(p, messages, false)
+    assert plan.failures.len() == 1 && plan.failures[0] == "${prefix}Beta"
+    assert plan.warnings.len() == 2 && plan.warnings.contains(client)
+    let held = health_decision(p, messages, true)
+    assert held.failures.is_empty() && held.warnings.len() == 1 && held.warnings[0] == "disk space"
+}
+
+test "list file protection, tag veto and unknown language" {
+    let p = list_policy(Rules {})
+    p.year = 1985
+    p.released = true
+    p.languages = ["spanish"]
+    p.genres = ["western"]
+    let movie = "{\"tags\":[3,4],\"year\":1984,\"hasFile\":true,\"isAvailable\":false,\"originalLanguage\":{\"name\":\"Unknown\"}}"
+    assert list_decision(p, fixture_row(movie), 3, 0) == ""
+    let missing = movie.replace("true", "false")
+    assert list_decision(p, fixture_row(missing), 3, 4) == ""
+    assert list_decision(p, fixture_row(missing), 1, 0) == ""
+    assert list_decision(p, fixture_row(missing), 3, 0) == "year"
+    assert list_decision(p, fixture_row(missing.replace("1984", "1985")), 3, 0) == "unreleased"
+    assert list_decision(p, fixture_row(movie.replace("Unknown", "Italian")), 3, 0) == "language"
+    assert list_decision(p, fixture_row("{\"tags\":[3],\"genres\":[\"Western\"],\"hasFile\":true}"), 3, 0) == "genre"
+}
+
+test "independent content rules and vetoes" {
+    let p = list_policy(Rules {})
+    p.keywords = ["reef"]
+    p.keyword_except = ["history"]
+    p.soft = ["ocean"]
+    p.soft_genres = ["adventure"]
+    p.soft_except = ["mystery"]
+    p.overview = ["dive"]
+    p.overview_except = ["history"]
+    p.studios = ["bay"]
+    let movie = "{\"keywords\":[\"reef\"],\"genres\":[\"Adventure\"]}"
+    assert list_content(p, fixture_row(movie)) == "keyword"
+    assert list_content(p, fixture_row(movie.replace("Adventure", "History"))) == ""
+    let soft = movie.replace("reef", "ocean")
+    assert list_content(p, fixture_row(soft)) == "conditional keyword"
+    assert list_content(p, fixture_row(soft.replace("Adventure", "Adventure\",\"Mystery"))) == ""
+    assert list_content(p, fixture_row(soft.replace("Adventure", "Family"))) == ""
+    assert list_content(p, fixture_row("{\"overview\":\"A diver\"}")) == "overview"
+    assert list_content(p, fixture_row("{\"overview\":\"skydive\"}")) == ""
+    assert list_content(p, fixture_row("{\"studio\":\"Bay Productions\"}")) == "studio"
+}
+
+test "a dated home release overrides cinema plus ninety days" {
+    let now = std.time.parse_rfc3339("2025-04-01T00:00:00Z") catch { std.Malformed { .. } => { assert false; return } }
+    let cinema = "\"inCinemas\":\"2025-01-01T00:00:00Z\""
+    let future = "\"digitalRelease\":\"2025-05-01T00:00:00Z\""
+    assert list_released(fixture_row("{$cinema}"), now)
+    assert !list_released(fixture_row("{$cinema,$future}"), now)
+    assert list_released(fixture_row("{$future,\"physicalRelease\":\"2025-04-01T00:00:00Z\"}"), now)
+    assert !list_released(.Null, now)
+}
+
+test "absent job is disabled and bad options fail closed" {
+    assert (tidy_apps(Rules {}, "queue") ?? []).is_empty()
+    for opt in ["live = true", "remove_typo = x", "review_after_minutes = -1", "apps = unknown"] {
+        let r = parse_rules("[app a]\ntype = radarr\nurl = http://localhost\nkey_file = /key\n[tidy queue]\n$opt") catch { Usage { .. } => { assert false; return } }
+        assert (try tidy_apps(r, "queue")).is_err()
+    }
+}

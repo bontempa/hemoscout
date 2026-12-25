@@ -1,0 +1,114 @@
+/// One review item per download. Manual marks survive observations until the download leaves.
+namespace hemoscout
+
+@derive(std.Json)
+struct ReviewItem {
+    key: str
+    app: str
+    qid: u64
+    downloadId: str
+    title: str
+    messages: Vec<str>
+    first_seen: u64
+    triggers: u64 = 0
+    last_trigger: u64 = 0
+    status: str = "pending"
+    note: str = ""
+    marked_at: u64 = 0
+}
+
+priv fn review_load(dir: str) -> Vec<ReviewItem> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let text = tidy_text("$dir/review.json", "[]")?
+    std.json.decode<Vec<ReviewItem>>(text) ?? fail Problem { message: "damaged review.json" }
+}
+
+priv fn review_save(dir: str, rows: Vec<ReviewItem>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    replace_file("$dir/review.json", std.json.encode(rows))?
+}
+
+priv fn review_due(row: ReviewItem, now: u64, grace: u64) -> bool {
+    row.status == "pending" && row.triggers < 2 && now >= row.first_seen && now - row.first_seen >= grace &&
+        (row.triggers == 0 || (now >= row.last_trigger && now - row.last_trigger >= 21600))
+}
+
+priv fn review_observe(mut rows: Vec<ReviewItem>, item: ReviewItem) {
+    for i in 0..rows.len() {
+        if rows[i].key == item.key {
+            rows[i].qid = item.qid
+            rows[i].title = item.title.clone()
+            rows[i].messages = item.messages.clone()
+            return
+        }
+    }
+    rows.push(item.clone())
+}
+
+priv fn review_hook(r: Rules, hook: str) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("")
+    for arg in hook.replace("\t", " ").split(" ") {
+        if arg.is_empty() { continue }
+        if cmd.program.is_empty() { cmd.program = arg.clone() } else { cmd.args.push(arg.clone()) }
+    }
+    let file = tidy_setting(r, "queue", "hook_argument_file", "")
+    if !file.is_empty() {
+        let text = std.sys.Fs.read_text(file) ?? fail Problem { message: "cannot read hook argument file" }
+        if text.trim().is_empty() { fail Problem { message: "empty hook argument" } }
+        cmd.args.push(text.trim().clone())
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    opts.stdout = .Null
+    opts.stderr = .Null
+    opts.detached = true
+    let child = std.sys.spawn_io(cmd, opts) ?? fail Problem { message: "cannot start review hook" }
+    let result = std.sys.IoChild.detach(move child)
+    match move result {
+        .Ok(_) => {}
+        .Err(std.sys.IoDetachError { child: failed, .. }) => { std.sys.IoChild.abort(move failed); fail Problem { message: "cannot detach review hook" } }
+    }
+}
+
+priv fn review_trigger(mut t: TidyRun, r: Rules, mut rows: Vec<ReviewItem>, active: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let hook = tidy_setting(r, "queue", "hook", "")
+    let now = now_seconds()
+    if !t.state.live || hook.is_empty() || now < t.state.last_hook || now - t.state.last_hook < 120 { return }
+    let grace = (std.num.parse_u64(tidy_setting(r, "queue", "review_after_minutes", "60")) ?? 60) * 60
+    let due: Vec<u64> = []
+    for i in 0..rows.len() {
+        if active.contains(rows[i].key.clone()) && review_due(rows[i], now, grace) { due.push(i) }
+    }
+    if due.is_empty() { return }
+    // Reserve before spawn: a crash can lose a notification but cannot send a third one.
+    for i in due { rows[i].triggers += 1; rows[i].last_trigger = now }
+    review_save(t.dir, rows)?
+    t.state.last_hook = now
+    tidy_save(t)?
+    review_hook(r, hook) catch {
+        Problem { message, .. } => {
+            for i in due { rows[i].triggers -= 1; rows[i].last_trigger = 0 }
+            review_save(t.dir, rows)?
+            tidy_warning(mut t, "queue", message, "error")?
+            return
+        }
+    }
+    tidy_action(mut t, "queue", 0, "review hook", "${due.len()} pending")?
+}
+
+priv fn run_review(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
+    state_dir(o.state)?
+    let lock = take_lock(o.state, 60)?
+    defer tidy_close(move lock)
+    let rows = review_load(o.state)?
+    if o.args.is_empty() { emit("${std.json.encode(rows)}\n"); return 0 }
+    let status = o.args[1].clone()
+    if !words("handled human pending").contains(status) { fail Usage { message: "expected handled, human or pending" } }
+    for i in 0..rows.len() {
+        if rows[i].key != o.args[0] { continue }
+        rows[i].status = status.clone()
+        rows[i].note = if o.args.len() == 3 { o.args[2].clone() } else { "" }
+        rows[i].marked_at = now_seconds()
+        review_save(o.state, rows)?
+        return 0
+    }
+    fail Usage { message: "unknown review key" }
+}

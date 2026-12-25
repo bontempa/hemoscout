@@ -1,0 +1,216 @@
+/// Only plan deletes after resolving labels. Enforce the limit across the whole job.
+namespace hemoscout
+
+struct ListPolicy {
+    tag: str
+    exempt: str
+    languages: Vec<str>
+    genres: Vec<str>
+    keywords: Vec<str>
+    keyword_except: Vec<str>
+    soft: Vec<str>
+    soft_genres: Vec<str>
+    soft_except: Vec<str>
+    overview: Vec<str>
+    overview_except: Vec<str>
+    studios: Vec<str>
+    year: u64
+    released: bool
+    limit: u64
+}
+
+priv fn list_terms(r: Rules, key: str) -> Vec<str> { tidy_parts(std.text.lower(tidy_setting(r, "lists", key, ""))) }
+
+priv fn list_policy(r: Rules) -> ListPolicy {
+    ListPolicy {
+        tag: tidy_setting(r, "lists", "tag", ""), exempt: tidy_setting(r, "lists", "except_tag", ""),
+        languages: words(std.text.lower(tidy_setting(r, "lists", "languages", ""))), genres: list_terms(r, "genres"),
+        keywords: list_terms(r, "keywords"), keyword_except: list_terms(r, "keyword_except"),
+        soft: list_terms(r, "soft_keywords"), soft_genres: list_terms(r, "soft_genres"), soft_except: list_terms(r, "soft_except"),
+        overview: list_terms(r, "overview"), overview_except: list_terms(r, "overview_except"), studios: list_terms(r, "studios"),
+        year: std.num.parse_u64(tidy_setting(r, "lists", "min_year", "0")) ?? 0,
+        released: tidy_setting(r, "lists", "released_only", "no") == "yes",
+        limit: std.num.parse_u64(tidy_setting(r, "lists", "max_removals", "25")) ?? 25
+    }
+}
+
+priv fn list_intersects(values: std.json.Value, terms: Vec<str>) -> bool {
+    if terms.is_empty() || !values.is_array() { return false }
+    for i in 0..values.len() { if terms.contains(std.text.lower(tidy_at(values, i).as_str() ?? "")) { return true } }
+    false
+}
+
+/// A prefix at the start of a word (the previous byte is not an ASCII letter).
+priv fn list_prefix(text: str, terms: Vec<str>) -> bool {
+    for term in terms {
+        if !text.contains(term) { continue }
+        for i in 0..text.len() {
+            if i != 0 && text.byte(i - 1) >= 'a' && text.byte(i - 1) <= 'z' { continue }
+            if text.byte(i) == term.byte(0) && text[i..].starts_with(term) { return true }
+        }
+    }
+    false
+}
+
+priv fn list_content(p: ListPolicy, movie: std.json.Value) -> str {
+    let genres = tidy_field(movie, "genres")
+    let keywords = tidy_field(movie, "keywords")
+    if list_intersects(keywords, p.keywords) && !list_intersects(genres, p.keyword_except) { return "keyword" }
+    if list_intersects(keywords, p.soft) && list_intersects(genres, p.soft_genres) && !list_intersects(genres, p.soft_except) { return "conditional keyword" }
+    if !p.overview.is_empty() && !list_intersects(genres, p.overview_except) && list_prefix(std.text.lower(tidy_str(movie, "overview")), p.overview) { return "overview" }
+    let studio = std.text.lower(tidy_str(movie, "studio"))
+    for word in p.studios { if studio.contains(word) { return "studio" } }
+    if list_intersects(genres, p.genres) { return "genre" }
+    ""
+}
+
+priv fn list_decision(p: ListPolicy, movie: std.json.Value, tag: u64, exempt: u64) -> str {
+    let tags = tidy_field(movie, "tags")
+    if tag == 0 || !tags.is_array() { return "" }
+    let matched = false
+    for i in 0..tags.len() {
+        let id = tidy_at(tags, i).as_u64() ?? return ""
+        if id == exempt { return "" }
+        if id == tag { matched = true }
+    }
+    if !matched { return "" }
+    let language = std.text.lower(tidy_str(tidy_field(movie, "originalLanguage"), "name"))
+    if !p.languages.is_empty() && !language.is_empty() && language != "unknown" && language != "original" && !p.languages.contains(language) { return "language" }
+    let content = list_content(p, movie)
+    if !content.is_empty() { return content }
+    if tidy_field(movie, "hasFile").as_bool() ?? true { return "" }
+    let year = tidy_num(movie, "year")
+    if year > 0 && year < p.year { return "year" }
+    if p.released && !(tidy_field(movie, "isAvailable").as_bool() ?? true) { return "unreleased" }
+    ""
+}
+
+priv fn list_released(movie: std.json.Value, now: std.time.Timestamp) -> bool {
+    let dated = false
+    for k in ["physicalRelease", "digitalRelease", "inCinemas"] {
+        if k == "inCinemas" && dated { return false }
+        let raw = tidy_str(movie, k)
+        if raw.is_empty() { continue }
+        dated = true
+        let date = std.time.parse_rfc3339(raw) ?? continue
+        if k == "inCinemas" { date = std.time.add(date, std.time.seconds(7776000)) ?? return false }
+        if now >= date { return true }
+    }
+    false
+}
+
+struct ListRemoval { app: str, id: u64, tmdb: u64, title: str, why: str }
+
+priv fn list_label(tags: std.json.Value, label: str) -> u64 fails { Problem } {
+    if label.is_empty() { return 0 }
+    let found: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tidy_at(tags, i)
+        if tidy_str(tag, "label") == label {
+            if found != 0 { fail Problem { message: "duplicate tag $label" } }
+            found = tidy_num(tag, "id")
+        }
+    }
+    if found == 0 { fail Problem { message: "missing tag $label" } }
+    found
+}
+
+priv fn list_plan(a: App, key: str, p: ListPolicy, mut plan: Vec<ListRemoval>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let tags = tidy_get(a, key, "/tag")?
+    let tag = list_label(tags, p.tag)?
+    let exempt = list_label(tags, p.exempt)?
+    let movies = tidy_get(a, key, "/movie")?
+    if !movies.is_array() { fail Problem { message: "expected a movie list" } }
+    for i in 0..movies.len() {
+        let movie = tidy_at(movies, i)
+        let why = list_decision(p, movie, tag, exempt)
+        if why.is_empty() { continue }
+        let id = tidy_num(movie, "id")
+        let tmdb = tidy_num(movie, "tmdbId")
+        if id == 0 || (why == "unreleased" && tmdb == 0) { fail Problem { message: "missing movie identifier" } }
+        plan.push(ListRemoval { app: a.name.clone(), id, tmdb, title: tidy_str(movie, "title"), why })
+    }
+}
+
+priv fn list_lift(mut t: TidyRun, a: App, key: str, held: HeldMovie, exclusions: std.json.Value) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let id = held.tmdb
+    let meta = tidy_get(a, key, "/movie/lookup/tmdb?tmdbId=$id")?
+    if tidy_num(meta, "tmdbId") != 0 && tidy_num(meta, "tmdbId") != id { fail Problem { message: "lookup ID mismatch" } }
+    if !list_released(meta, std.sys.Clock.wall()) { return false }
+    for i in 0..exclusions.len() {
+        let row = tidy_at(exclusions, i)
+        if tidy_num(row, "tmdbId") != id { continue }
+        let eid = tidy_num(row, "id")
+        if eid == 0 { fail Problem { message: "missing exclusion ID" } }
+        if t.state.live { let _ = call_app(a, key, "DELETE", "/exclusions/$eid", "", 60)? }
+        tidy_action(mut t, a.name, id, held.title, "lift exclusion")?
+        break
+    }
+    t.state.live
+}
+
+priv fn list_lifts(mut t: TidyRun, a: App, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let keep: Vec<HeldMovie> = []
+    let exclusions: std.json.Value = .Null
+    let pending = t.state.held.clone()
+    for held in pending {
+        if held.app != a.name { keep.push(held.clone()); continue }
+        if exclusions.is_null() {
+            exclusions = tidy_get(a, key, "/exclusions")?
+            if !exclusions.is_array() { fail Problem { message: "expected exclusions" } }
+        }
+        let lifted = list_lift(mut t, a, key, held, exclusions) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, "exclusion ${held.tmdb}: $message", "error")?; false }
+            _ => ?
+        }
+        if !lifted { keep.push(held.clone()) }
+    }
+    t.state.held = move keep
+    tidy_save(t)?
+}
+
+priv fn list_remove(mut t: TidyRun, a: App, key: str, row: ListRemoval) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let files = row.why != "year" && row.why != "unreleased"
+    if t.state.live {
+        let _ = call_app(a, key, "DELETE", "/movie/${row.id}?deleteFiles=$files&addImportExclusion=true", "", 120)?
+        // A later permanent rule supersedes an earlier temporary exclusion.
+        let keep: Vec<HeldMovie> = []
+        for h in t.state.held { if h.app != a.name || h.tmdb != row.tmdb { keep.push(h.clone()) } }
+        if row.why == "unreleased" { keep.push(HeldMovie { app: a.name.clone(), tmdb: row.tmdb, title: row.title.clone() }) }
+        t.state.held = move keep
+        tidy_save(t)?
+    }
+    tidy_action(mut t, a.name, row.id, row.title, "exclude (${row.why}, delete files: $files)")?
+}
+
+priv fn tidy_lists(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let policy = list_policy(r)
+    let plan: Vec<ListRemoval> = []
+    let keys: Vec<str> = []
+    for a in apps {
+        let key = read_key(a.key_file) catch { Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")?; continue } }
+        keys.push(key.clone())
+        list_plan(a, key, policy, mut plan) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, message, tidy_unavailable(message))? }
+        }
+    }
+    if plan.len() > policy.limit {
+        tidy_warning(mut t, "lists", "${plan.len()} matches exceed max_removals ${policy.limit}; nothing removed", "hard")?
+        return
+    }
+    if !t.state.ok { return }
+    for i in 0..apps.len() {
+        let a = apps[i].clone()
+        list_lifts(mut t, a, keys[i]) catch {
+            Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")?; continue }
+            _ => ?
+        }
+        for row in plan {
+            if row.app != a.name { continue }
+            list_remove(mut t, a, keys[i], row) catch {
+                Problem { message, .. } => { tidy_warning(mut t, a.name, "movie ${row.id}: $message", "error")? }
+                _ => ?
+            }
+        }
+    }
+}
