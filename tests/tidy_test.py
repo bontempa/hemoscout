@@ -1,0 +1,422 @@
+"""Disposable tidy jobs. PATH contains only recording stand-ins, never host tools."""
+
+import calendar
+import json
+import time
+from fake_arr import Case, episode, movie, now, series, stamp, until, window
+
+QUEUE = "apps = radarr sonarr\nremove = spare copy|equal or better\nremove_if_file = verify copy|duplicate file\nblocklist = corrupt data|broken archive\nimport_by_id = yes\nreview_after_minutes = 60\n"
+LISTS = "tag = auto\nexcept_tag = preserve\nlanguages = English French\nmin_year = 2000\ngenres = music\nkeywords = lizard|cactus\nreleased_only = yes\nmax_removals = 25\n"
+MATCH = "Episode was matched to series by ID"
+LOCKOUT = "Indexers unavailable due to failures for more than 6 hours: Blue, Copper"
+
+
+def queued(i, msg="stuck", tv=False, **kw):
+    item = dict(
+        id=i,
+        downloadId=f"FAKE{i}",
+        title=f"Polar Kite {i}",
+        status="completed",
+        trackedDownloadState="importPending",
+        trackedDownloadStatus="warning",
+        sizeleft=0,
+        added=stamp(now() - 7200),
+        outputPath=f"/fiction/{i}",
+        statusMessages=[dict(title="Import blocked", messages=[msg])],
+    )
+    item.update(dict(seriesId=7, episodeId=i) if tv else dict(movieId=i))
+    return dict(item, **kw)
+
+
+def manual(i, **kw):
+    return dict(
+        dict(
+            id=i,
+            downloadId=f"FAKE{i}",
+            series=series(7),
+            episodes=[episode(i, 7)],
+            path=f"/fiction/{i}/part.mkv",
+            relativePath="part.mkv",
+            rejections=[],
+            quality=dict(quality=dict(id=3, name="WEB")),
+            languages=[dict(id=1, name="English")],
+        ),
+        **kw,
+    )
+
+
+def warning(msg, source="IndexerStatusCheck"):
+    return dict(source=source, type="warning", message=msg, wikiUrl="")
+
+
+def deletions(arr, root):
+    return {
+        int(p.split("/")[1]): q for m, p, q, _ in arr.writes if m == "DELETE" and p.startswith(root + "/")
+    }
+
+
+class Tidy(Case):
+    def job(self, name, settings, live="yes"):
+        self.configure(extra=self.app("sonarr") + f"[tidy {name}]\nlive = {live}\n" + settings)
+
+    def tidy(self, job, *args, code=0):
+        return "".join(self.cli("tidy", job, *args, code=code))
+
+    def check(self, code=0):
+        return "".join(self.cli("check", code=code)).strip()
+
+    def unchanged(self):
+        self.assertFalse(self.r.writes or self.s.writes or self.p.writes)
+        self.assertFalse(self.log())
+
+    def log(self):
+        f = self.root / "record"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def recorder(self, name, action="exit 0"):
+        f = self.root / name
+        f.write_text(f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "{self.root}/record"\n' + action + "\n")
+        f.chmod(0o700)
+        return f
+
+    def test_absent_sections_do_nothing(self):
+        self.r.data["queue"] = [queued(1, "equal or better")]
+        for job in ("queue", "health", "lists"):
+            self.tidy(job, code=(0, 1, 2))
+        self.unchanged()
+        self.assertFalse(self.r.calls)
+
+    def test_queue_remove_file_resolution_blocklist_and_guards(self):
+        self.job("queue", QUEUE)
+        self.r.data["queue"] = [
+            queued(1, "equal or better"),
+            queued(2, "verify copy"),
+            queued(3, "duplicate file"),
+            queued(4, "broken archive"),
+            queued(5, "duplicate file", movieId=None),
+            queued(6, "spare copy", status="downloading"),
+            queued(7, "duplicate file", movieId=None),
+            queued(8, "corrupt data", status="downloading"),
+            queued(9, "not listed"),
+        ]
+        self.r.data["movie"] = [movie(2, hasFile=True), movie(3), movie(5, hasFile=True)]
+        self.r.data["manualimport"] = [manual(5, movie=movie(5, hasFile=True))]
+        self.s.data["queue"] = [queued(10, "broken archive", True), queued(11, "equal or better", True)]
+        self.tidy("queue")
+        drops = deletions(self.r, "queue")
+        self.assertEqual(set(drops), {1, 2, 4, 5})
+        self.assertEqual(set(deletions(self.s, "queue")), {11})
+        for i, q in drops.items():
+            self.assertEqual(q.get("removeFromClient"), "true")
+            self.assertEqual(q.get("blocklist", "false"), "true" if i == 4 else "false")
+        self.assertTrue(
+            any(m == "POST" and p == "command" and b.get("movieIds") == [4] for m, p, q, b in self.r.writes)
+            or drops[4].get("skipRedownload") == "false"
+        )
+        self.assertTrue(any(p == "manualimport" for _, p, _, _ in self.r.calls))
+        self.read("tidy-queue.json")
+
+    def test_queue_simulation_and_dry(self):
+        self.r.data["queue"] = [queued(1, "spare copy"), queued(2, "corrupt data"), queued(3, "verify copy")]
+        self.r.data["movie"] = [movie(3, hasFile=True)]
+        self.s.data["queue"] = [queued(4, MATCH, True)]
+        self.s.data["manualimport"] = [manual(4)]
+        for live, args in [("no", ()), ("yes", ("--dry-run",))]:
+            self.job("queue", QUEUE, live)
+            self.tidy("queue", *args)
+            self.unchanged()
+            self.assertTrue(any(e["kind"] == "queue" and e["action"] == "would-do" for e in self.lines()))
+
+    def test_sonarr_only_one_clean_matching_file_two_tries(self):
+        self.job("queue", QUEUE)
+        self.s.data["queue"] = [queued(i, MATCH, True) for i in range(1, 8)] + [queued(8, "other", True)]
+        self.s.data["manualimport"] = [
+            manual(1),
+            manual(2),
+            manual(2, id=20),
+            manual(3, rejections=[dict(reason="bad")]),
+            manual(4, series=series(9)),
+            manual(5, episodes=[episode(90, 7)]),
+            manual(6, episodes=[]),
+            manual(8),
+        ]
+        for count in (1, 2, 2):
+            self.tidy("queue")
+            self.assertEqual(len(self.s.writes), count)
+        for m, p, q, b in self.s.writes:
+            self.assertEqual((m, p, b["name"]), ("POST", "command", "ManualImport"))
+            (f,) = b["files"]
+            self.assertEqual((f["seriesId"], f["episodeIds"], f["path"]), (7, [1], manual(1)["path"]))
+
+    def test_import_disabled_and_manual_failure(self):
+        self.s.data["queue"] = [queued(1, MATCH, True)]
+        self.s.data["manualimport"] = [manual(1)]
+        self.job("queue", QUEUE.replace("import_by_id = yes", "import_by_id = no"))
+        self.tidy("queue")
+        self.unchanged()
+        self.job("queue", QUEUE)
+        self.s.fault["manualimport"] = 500
+        self.tidy("queue", code=(0, 1))
+        self.unchanged()
+
+    def test_review_delay_hook_and_departure(self):
+        hook = self.recorder("notify")
+        self.job("queue", QUEUE + f"hook = {hook} ferry\n")
+        self.r.data["queue"] = [queued(1)]
+        self.tidy("queue")
+        self.assertFalse(self.log())
+
+        # Age only timestamps in this disposable job's persisted state, not IDs.
+        def age(seconds):
+            def older(x):
+                if isinstance(x, dict):
+                    return {k: older(v) for k, v in x.items()}
+                if isinstance(x, list):
+                    return list(map(older, x))
+                return x - seconds if type(x) == int and now() - 172800 < x <= now() else x
+
+            for name in ("tidy-queue.json", "review.json"):
+                if (self.state / name).exists():
+                    self.seed([older(self.read(name))], name)
+
+        age(3700)
+        self.tidy("queue")
+        self.assertEqual(len(self.read("review.json")), 1)
+        until(lambda: self.log())
+        self.assertIn("notify ferry", self.log()[0])
+        self.tidy("queue")
+        self.assertEqual(len(self.log()), 1)
+        age(21700)
+        self.tidy("queue")
+        until(lambda: len(self.log()) >= 2)
+        age(21700)
+        self.tidy("queue")
+        time.sleep(0.15)
+        self.assertEqual(len(self.log()), 2)
+        self.r.data["queue"] = []
+        self.tidy("queue")
+        self.assertEqual(self.read("review.json"), [])
+
+    def test_health_changed_partial_ignore_and_prowlarr(self):
+        self.job(
+            "health",
+            f"apps = radarr sonarr\nprowlarr = {self.url}/prowlarr {self.key}\nignore = Blue|Cosmetic\n",
+            "no",
+        )
+        self.r.data["health"] = [warning(LOCKOUT)]
+        self.s.data["health"] = [warning("Cosmetic only", "Housekeeping")]
+        self.p.data["health"] = [warning("Planetary relay offline", "Relay")]
+        self.tidy("health")
+        self.assertTrue(all(any(p == "health" for _, p, _, _ in a.calls) for a in (self.r, self.s, self.p)))
+        self.read("tidy-health.json")
+        text = self.check()
+        self.assertIn("Copper", text)
+        self.assertIn("Planetary relay offline", text)
+        self.assertNotRegex(text, "Blue|Cosmetic")
+        self.assertFalse(self.check())
+        self.tidy("health")
+        self.assertFalse(self.check())
+        self.p.data["health"] = [warning("Relay temperature high", "Relay")]
+        self.tidy("health")
+        self.assertIn("Relay temperature high", self.check())
+        self.read("checked.json")
+        self.unchanged()
+
+    def reset(self, live="yes", quiet=False, container=True, database=True):
+        self.r.data["health"] = [warning(LOCKOUT)]
+        rules = "apps = radarr\nreset_indexers = yes\n"
+        if quiet:
+            rules += "quiet = " + window(-30, 30) + "\n"
+        if container:
+            rules += "container.radarr = fake-nebula\n"
+        if database:
+            (self.root / "fiction.db").touch()
+            rules += f"database.radarr = {self.root}/fiction.db\n"
+        self.job("health", rules, live)
+
+    def assert_reset(self, n):
+        rows = self.log()
+        self.assertEqual(len(rows), 3 * n)
+        for i in range(0, len(rows), 3):
+            self.assertEqual(rows[i], "docker stop fake-nebula")
+            self.assertIn("sqlite3 ", rows[i + 1])
+            self.assertIn(str(self.root / "fiction.db"), rows[i + 1])
+            self.assertIn("UPDATE", rows[i + 1].upper())
+            self.assertEqual(rows[i + 2], "docker start fake-nebula")
+
+    def test_reset_limit_and_recovery(self):
+        self.recorder("docker")
+        self.recorder("sqlite3")
+        self.reset()
+        for i in range(3):
+            self.r.data["health"] = [warning(LOCKOUT + str(i))]
+            self.tidy("health")
+            self.assert_reset(min(i + 1, 2))
+
+    def test_ordinary_health_warning_is_not_a_lockout(self):
+        self.recorder("docker")
+        self.recorder("sqlite3")
+        self.reset()
+        self.r.data["health"] = [warning("Space running low", "DiskSpaceCheck")]
+        self.tidy("health")
+        self.assertIn("Space running low", self.check())
+        self.unchanged()
+
+    def test_reset_failure_restarts_and_check_hard(self):
+        self.recorder("docker")
+        self.recorder("sqlite3", "exit 7")
+        self.reset()
+        self.tidy("health", code=(0, 1))
+        self.assert_reset(1)
+        self.assertTrue(self.check(1))
+        self.assertFalse(self.check((0, 1)))
+
+    def test_reset_sigterm_restarts(self):
+        self.recorder("docker")
+        self.recorder("sqlite3", "/bin/sleep 1")
+        self.reset()
+        p = self.spawn("tidy", "health")
+        until(lambda: len(self.log()) >= 2)
+        p.terminate()
+        self.finish(p, (0, 1, 143, -15), 8)
+        until(lambda: len(self.log()) >= 3)
+        self.assert_reset(1)
+
+    def test_reset_disabled_dry_or_unconfigured(self):
+        self.recorder("docker")
+        self.recorder("sqlite3")
+        for kw in [dict(live="no"), dict(container=False), dict(database=False), {}]:
+            self.reset(**kw)
+            self.tidy("health", *(() if kw else ("--dry-run",)), code=(0, 1, 2))
+            self.unchanged()
+        self.reset()
+        self.cfg.write_text(self.cfg.read_text().replace("reset_indexers = yes", "reset_indexers = no"))
+        self.tidy("health")
+        self.unchanged()
+
+    def test_quiet_holds_download_clients_never_resets(self):
+        self.recorder("docker")
+        self.recorder("sqlite3")
+        self.reset(quiet=True)
+        self.r.data["health"].append(
+            warning("Download clients unavailable: PolarDrop", "DownloadClientStatusCheck")
+        )
+        self.tidy("health")
+        msg = self.check()
+        self.assertNotIn("PolarDrop", msg)
+        self.assertIn("Copper", msg)
+        self.unchanged()
+
+    def test_missing_programs_reported(self):
+        self.reset()
+        for name in ("docker", "sqlite3"):
+            if name == "sqlite3":
+                self.recorder("docker")
+            text = self.tidy("health", code=(0, 1))
+            text += self.check((0, 1))
+            if (self.state / "events.jsonl").exists():
+                text += json.dumps(self.lines())
+            self.assertIn(name, text.lower())
+            if self.log():
+                self.assertEqual(self.log()[-1], "docker start fake-nebula")
+
+    def test_check_healthy_then_two_failures_then_recovery(self):
+        self.job("health", "apps = radarr\n", "no")
+        self.tidy("health")
+        self.assertFalse(self.check())
+        self.r.fault["health"] = 500
+        self.tidy("health", code=(0, 1))
+        self.check()
+        self.tidy("health", code=(0, 1))
+        self.assertTrue(self.check(1))
+        self.assertFalse(self.check((0, 1)))
+        self.r.fault.clear()
+        self.tidy("health")
+        self.assertFalse(self.check())
+        self.unchanged()
+
+    def lists(self, live="yes", limit=25):
+        self.job("lists", LISTS.replace("= 25", f"= {limit}"), live)
+        self.r.data["tag"] = [dict(id=1, label="auto"), dict(id=2, label="preserve")]
+        other = dict(id=4, name="Spanish")
+        self.r.data["movie"] = [
+            movie(1, tags=[1], hasFile=True, originalLanguage=other),
+            movie(2, tags=[1], hasFile=True, genres=["Music"]),
+            movie(3, tags=[1], title="Cactus Loop", hasFile=True),
+            movie(4, tags=[1], year=1999),
+            movie(5, tags=[1], isAvailable=False, status="announced", digitalRelease=stamp(now() + 90000)),
+            movie(6, tags=[1, 2], originalLanguage=other),
+            movie(7, genres=["Music"]),
+            movie(8, tags=[1], hasFile=True, year=1999),
+            movie(
+                9,
+                tags=[1],
+                hasFile=True,
+                isAvailable=False,
+                status="announced",
+                digitalRelease=stamp(now() + 90000),
+            ),
+            movie(10, tags=[1], originalLanguage=dict(id=0, name="Unknown")),
+            movie(11, tags=[1], year=2000),
+            movie(12, tags=[1], originalLanguage=dict(id=2, name="French")),
+            movie(13, tags=[1], title="Lizard Orbit"),
+        ]
+
+    def test_list_rules_files_exclusions_exact_limit(self):
+        self.lists(limit=6)
+        self.tidy("lists")
+        drops = deletions(self.r, "movie")
+        self.assertEqual(set(drops), {1, 2, 3, 4, 5, 13})
+        for i, q in drops.items():
+            if i <= 3:
+                self.assertEqual(q.get("deleteFiles"), "true")
+            self.assertTrue(
+                q.get("addImportExclusion") == "true"
+                or any(
+                    m == "POST" and p == "exclusions" and b["tmdbId"] == 900000 + i
+                    for m, p, _, b in self.r.writes
+                )
+            )
+        self.assertFalse(self.s.calls)
+        self.read("tidy-lists.json")
+
+    def test_list_temporary_exclusion_only(self):
+        self.lists()
+        row = self.r.data["movie"][4]
+        self.r.data["movie"] = [row]
+        self.tidy("lists")
+        self.assertIn(5, deletions(self.r, "movie"))
+        self.r.data["exclusions"] = [
+            dict(id=21, tmdbId=row["tmdbId"], movieTitle=row["title"], movieYear=row["year"]),
+            dict(id=22, tmdbId=900088, movieTitle="Other", movieYear=2001),
+        ]
+        self.tidy("lists")
+        self.assertFalse(deletions(self.r, "exclusions"))
+        # Time-travel the stored release date and lookup result, preserving unrelated exclusions.
+        f = self.state / "tidy-lists.json"
+        old = row["digitalRelease"]
+        f.write_text(
+            f.read_text()
+            .replace(old[:10], stamp(now() - 90000)[:10])
+            .replace(str(calendar.timegm(time.strptime(old, "%Y-%m-%dT%H:%M:%SZ"))), str(now() - 90000))
+        )
+        self.r.data["movie"] = [movie(5)]
+        self.tidy("lists")
+        self.assertEqual(set(deletions(self.r, "exclusions")), {21})
+
+    def test_lists_over_limit_atomic_and_check_hard(self):
+        self.lists(limit=5)
+        self.tidy("lists", code=(0, 1))
+        self.unchanged()
+        self.assertTrue(self.check(1))
+        self.assertFalse(self.check((0, 1)))
+
+    def test_lists_dry_not_live_and_failed_tags(self):
+        for live, args in [("no", ()), ("yes", ("--dry-run",))]:
+            self.lists(live)
+            self.tidy("lists", *args)
+            self.unchanged()
+            self.assertTrue(any(e["kind"] == "lists" and e["action"] == "would-do" for e in self.lines()))
+        self.r.fault["tag"] = "invalid"
+        self.tidy("lists", code=(0, 1))
+        self.unchanged()
