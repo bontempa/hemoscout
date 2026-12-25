@@ -1,0 +1,23 @@
+namespace hemoscout
+
+test "settings in everyday units" {
+    let r = parse_rules("[server]\nport = 9000\n[app tv] # shows\ntype = sonarr\nurl = http://127.0.0.1:8989/\nkey_file = /k\ncutoff = yes\ncutoff_per_hour = 10\nhours = 22:00-06:00\n[tidy queue]\nlive = no\n") catch { Usage { .. } => { assert false; return } }
+    assert r.server.port == 9000
+    assert r.apps.len() == 1 && r.apps[0].name == "tv" && r.apps[0].url == "http://127.0.0.1:8989"
+    assert r.apps[0].cutoff.on && r.apps[0].cutoff.cap == 10 && !r.apps[0].live
+    assert r.apps[0].missing.on && r.apps[0].missing.cooldown_days == 14
+    assert r.tidy.len() == 2
+}
+
+test "bad settings name their line" {
+    for text in ["port = 1", "[server]\nport = 0", "[server]\nport = 1\nport = 2", "[app x]\ntype = lidarr", "[app x]\ntype = radarr", "[app X]", "[nope]", "[app x]\nupgrade_batch = 6", "[app x]\nupgrade_days = 6", "[app x]\nmissing_foo = 1", "[tidy other]"] {
+        assert (try parse_rules(text)).is_err()
+    }
+}
+
+test "search hours cross midnight and exclude their end" {
+    assert within_hours("", 5)
+    assert within_hours("22:00-06:00", 1320) && within_hours("22:00-06:00", 359) && !within_hours("22:00-06:00", 360)
+    assert within_hours("09:00-12:00, 18:00-22:00", 1080) && !within_hours("09:00-12:00", 720)
+    assert !valid_hours("9-12") && !valid_hours("25:00-26:00")
+}

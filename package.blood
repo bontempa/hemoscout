@@ -1,0 +1,6 @@
+Package {
+    name: "hemoscout"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    entry: "hemoscout.main"
+}

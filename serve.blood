@@ -1,0 +1,5 @@
+/// Web page and scheduler. Owned by the page worker.
+namespace hemoscout
+
+priv fn new_token(path: str) needs { std.sys.Fs, std.sys.Random } fails { Problem } { fail Problem { message: "not built yet" } }
+priv fn run_server(o: Options, r: Rules) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }

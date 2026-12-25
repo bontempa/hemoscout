@@ -1,0 +1,6 @@
+/// Housekeeping jobs, the change report and the review list. Owned by the tidy worker.
+namespace hemoscout
+
+priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
+priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }
+priv fn run_review(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } { fail Problem { message: "not built yet" } }

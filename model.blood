@@ -1,0 +1,110 @@
+/// Types shared by every part. Settings use the units people write; times are Unix seconds.
+namespace hemoscout
+
+/// Limits of one search pass. A cap of 0 means no hourly limit.
+pub struct Pass {
+    pub on: bool = false
+    pub batch: u64 = 1
+    pub cap: u64 = 1
+    pub cooldown_days: u64 = 21
+}
+
+/// One Radarr or Sonarr server.
+pub struct App {
+    pub name: str
+    pub kind: str
+    pub line: u64 = 0
+    pub url: str = ""
+    pub key_file: str = ""
+    pub live: bool = false
+    pub every_minutes: u64 = 30
+    pub missing: Pass = Pass { on: true, batch: 2, cap: 4, cooldown_days: 14 }
+    pub cutoff: Pass = Pass {}
+    pub upgrade: Pass = Pass { cooldown_days: 90 }
+    pub grace_hours: u64 = 6
+    pub hot_window_hours: u64 = 0
+    pub hot_every_hours: u64 = 2
+    pub queue_limit: u64 = 0
+    pub random: bool = true
+    pub series_window: u64 = 5
+    pub hours: str = ""
+    pub only_tags: Vec<str> = []
+    pub skip_tags: Vec<str> = []
+}
+
+pub struct ServerRules {
+    pub bind: str = "127.0.0.1"
+    pub port: u64 = 8877
+    pub token_file: str = ""
+    pub hosts: Vec<str> = []
+    pub secure: bool = false
+}
+
+/// A setting of a `[tidy NAME]` section, checked by the job that owns it.
+pub struct Entry {
+    pub section: str
+    pub key: str
+    pub value: str
+    pub line: u64
+}
+
+pub struct Rules {
+    pub server: ServerRules = ServerRules {}
+    pub apps: Vec<App> = []
+    pub tidy: Vec<Entry> = []
+}
+
+/// One line of events.jsonl.
+/// kind: missing | cutoff | upgrade | cycle | queue | health | lists
+/// action: searched | would-search | skipped | done | would-do | error | info
+@derive(std.Json)
+pub struct Event {
+    pub at: u64
+    pub app: str
+    pub kind: str
+    pub action: str
+    pub item: u64 = 0
+    pub label: str = ""
+    pub reason: str = ""
+    pub cycle: str = ""
+    pub trigger: str = "scheduled"
+}
+
+/// The last time an item was searched in one pass. One line of searches.jsonl.
+@derive(std.Json)
+pub struct Search {
+    pub at: u64
+    pub app: str
+    pub kind: str
+    pub item: u64
+    pub live: bool = true
+}
+
+/// What the page shows for one app; written by a cycle to status-APP.json.
+@derive(std.Json)
+pub struct AppStatus {
+    pub app: str
+    pub kind: str
+    pub live: bool
+    pub checked: u64 = 0
+    pub ok: bool = false
+    pub error: str = ""
+    pub version: str = ""
+    pub missing: u64 = 0
+    pub cutoff: u64 = 0
+    pub waiting: u64 = 0
+    pub ready: u64 = 0
+    pub unreleased: u64 = 0
+    pub searched_hour: u64 = 0
+    pub searched_day: u64 = 0
+    pub searched_week: u64 = 0
+    pub next: u64 = 0
+    pub paused: bool = false
+}
+
+pub struct Usage { pub message: str }
+
+pub struct Problem {
+    pub message: str
+    pub code: u64 = 503
+}

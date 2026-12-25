@@ -1,0 +1,100 @@
+/// Blocking requests to Radarr and Sonarr. Only one-shot commands use this; the web server never does.
+namespace hemoscout
+
+const REPLY_LIMIT: u64 = 67108864
+
+pub struct Target {
+    pub host: str
+    pub port: u64
+    pub base: str
+}
+
+priv fn target(url: str) -> Target fails { Problem } {
+    let rest = url[7..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let place = rest[0..slash].clone()
+    let colon = place.find(":") ?? place.len()
+    let port = if colon == place.len() { 80 } else { std.num.parse_u64(place[colon + 1..].clone()) ?? 0 }
+    if colon == 0 || port == 0 || port > 65535 { fail Problem { message: "bad app address" } }
+    Target { host: place[0..colon].clone(), port, base: rest[slash..].clone() }
+}
+
+priv fn socket_address(t: Target) -> std.sys.SocketAddr needs { std.sys.Process } fails { Problem } {
+    let host = if t.host == "localhost" { "127.0.0.1" } else { t.host.clone() }
+    if (try std.sys.SocketAddr.parse_ip(host, t.port.to_u16())) is .Ok(a) { return a }
+    fail Problem { message: "use an IP address or localhost for ${t.host}" }
+}
+
+priv fn find_break(b: [u8]) -> u64 {
+    let i: u64 = 3
+    while i < b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return i + 1 }
+        i += 1
+    }
+    0
+}
+
+/// The body of a complete HTTP/1.x reply, or the reason it cannot be used. Never repeats the server's text.
+priv fn reply_text(raw: [u8]) -> str fails { Problem } {
+    let start = find_break(raw)
+    if start == 0 { fail Problem { message: "incomplete reply" } }
+    let head = std.text.from_utf8_lossy(raw[0..start])
+    let first = head.split("\r\n")[0].split(" ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/1.") { fail Problem { message: "not an HTTP reply" } }
+    let code = std.num.parse_u64(first[1]) ?? 0
+    let length: Option<u64> = .None
+    for h in head.split("\r\n") {
+        let low = std.text.lower(h)
+        if low.starts_with("content-length:") { length = .Some(std.num.parse_u64(low[15..].trim().clone()) ?? fail Problem { message: "bad reply" }) }
+        if low.starts_with("transfer-encoding:") { fail Problem { message: "unexpected chunked reply" } }
+    }
+    if length is .Some(n) { if raw.len() - start < n { fail Problem { message: "incomplete reply" } } }
+    if code == 401 { fail Problem { message: "API key refused", code: 401 } }
+    if code < 200 || code > 299 { fail Problem { message: "HTTP $code", code } }
+    std.text.from_utf8_slice(raw[start..]) ?? fail Problem { message: "reply is not UTF-8" }
+}
+
+/// One request with one deadline. HTTP/1.0 makes the server send the body unchunked and then close.
+priv fn call_app(a: App, key: str, method: str, path: str, body: str, seconds: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let t = target(a.url)?
+    let addr = socket_address(t)?
+    let gone = Problem { message: "no answer from ${a.name}" }
+    let until = std.sys.Clock.now() + seconds * 1000000000
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 })) ?? fail gone
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? fail gone
+    let poll = std.sys.Poll.open() ?? fail gone
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable)) ?? fail gone
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("$method ${t.base}/api/v3$path HTTP/1.0\r\nHost: ${t.host}:${t.port}\r\nX-Api-Key: $key\r\nAccept: application/json\r\nConnection: close\r\n")
+    if !body.is_empty() { tx.push_str("Content-Type: application/json\r\n") }
+    if method != "GET" { tx.push_str("Content-Length: ${body.len()}\r\n") }
+    tx.push_str("\r\n")
+    tx.push_str(body)
+    let events: Vec<std.sys.PollEvent> = []
+    let rx = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        if now >= until { fail Problem { message: "${a.name} took too long" } }
+        let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now)) ?? fail gone
+        if events.is_empty() { continue }
+        if sent < tx.len() {
+            match try std.sys.Net.send_from(fd, tx, sent) {
+                .Ok(n) => { sent += n }
+                .Err(e) => { if e.kind != .WouldBlock { fail gone } }
+            }
+            if sent == tx.len() { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail gone }
+            continue
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 262144) {
+            .Ok(n) => { if n == 0 { break } }
+            .Err(e) => { if e.kind != .WouldBlock { fail gone } }
+        }
+        if rx.len() > REPLY_LIMIT { fail Problem { message: "reply from ${a.name} is too large" } }
+    }
+    reply_text(rx.view_of())?
+}
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } { std.sys.Poll.close(mut p) ?? return }

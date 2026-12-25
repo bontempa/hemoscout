@@ -1,0 +1,105 @@
+/// Command line, service wiring and exit codes.
+namespace hemoscout
+
+const VERSION: str = "0.1.0"
+const HELP: str = """
+    hemoscout [--config FILE] [--state DIR] command
+
+      serve                          web page and scheduler
+      run APP [--dry-run]            one search cycle now, ignoring the search hours
+      tidy queue|health|lists [--dry-run]
+      check                          print problems that changed since the last check
+      status [--json]
+      review                         items that need a decision, as JSON
+      review KEY handled|human|pending [NOTE]
+      import-searches FILE           searches already made, one JSON object per line
+      new-token FILE
+      --version | --help
+
+    Settings: ~/.config/hemoscout/hemoscout.conf. State: ~/.local/state/hemoscout.
+    An app or tidy job without "live = yes" only reports what it would do.
+
+    """
+
+pub struct Options {
+    pub config: str = ""
+    pub state: str = ""
+    pub cmd: str = ""
+    pub args: Vec<str> = []
+    pub dry: bool = false
+    pub json: bool = false
+    pub scheduled: bool = false
+}
+
+priv fn parse_args(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {}
+    let bad = Usage { message: "invalid arguments (try --help)" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--help" || a == "--version" { o.cmd = a; return o }
+        if a == "--dry-run" { o.dry = true; continue }
+        if a == "--json" { o.json = true; continue }
+        if a == "--scheduled" { o.scheduled = true; continue }
+        if a == "--config" || a == "--state" {
+            if i == args.len() || args[i].is_empty() { fail bad }
+            if a == "--config" { o.config = args[i].clone() } else { o.state = args[i].clone() }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") { fail bad }
+        if o.cmd.is_empty() { o.cmd = a } else { o.args.push(a) }
+    }
+    let n = o.args.len()
+    let fits = match o.cmd {
+        "serve" | "check" | "status" => n == 0
+        "run" | "tidy" | "import-searches" | "new-token" => n == 1
+        "review" => n == 0 || n == 2 || n == 3
+        _ => false
+    }
+    if !fits { fail bad }
+    if o.json && o.cmd != "status" { fail bad }
+    if (o.dry || o.scheduled) && o.cmd != "run" && o.cmd != "tidy" { fail bad }
+    if o.cmd == "tidy" && !words(TIDY_JOBS).contains(o.args[0].clone()) { fail bad }
+    o
+}
+
+priv fn emit(text: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(text)) ?? false
+}
+
+priv fn execute(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } {
+    if o.cmd == "--help" { emit(HELP); return 0 }
+    if o.cmd == "--version" { emit("hemoscout $VERSION\n"); return 0 }
+    if o.cmd == "new-token" { new_token(o.args[0])?; return 0 }
+    let r = load_rules(o.config)?
+    if o.cmd == "serve" { run_server(o, r)?; return 0 }
+    if o.cmd == "run" { return run_cycle(o, r)? }
+    if o.cmd == "tidy" { return run_tidy(o, r)? }
+    if o.cmd == "check" { return run_check(o, r)? }
+    if o.cmd == "status" { return print_status(o, r)? }
+    if o.cmd == "review" { return run_review(o)? }
+    import_searches(o, r)?
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } {
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let o = parse_args(std.os.args())?
+        let home = std.sys.Env.var_non_empty("HOME") ?? ""
+        if o.config.is_empty() {
+            let dir = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+            o.config = "$dir/hemoscout/hemoscout.conf"
+        }
+        if o.state.is_empty() {
+            let dir = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+            o.state = "$dir/hemoscout"
+        }
+        execute(o)?
+    } catch {
+        Usage { message } => { std.sys.Stdio.eprintln("hemoscout: $message"); 2 }
+        Problem { message, .. } => { std.sys.Stdio.eprintln("hemoscout: $message"); 1 }
+        std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("hemoscout: ${kind.message()}"); 1 }
+    }
+}
