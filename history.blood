@@ -15,9 +15,9 @@ priv fn history_source(dir: str, name: str) -> str needs { std.sys.Fs } fails { 
     std.text.from_utf8_slice(bytes.view_of()) ?? fail Problem { message: "invalid UTF-8 in $name" }
 }
 
-priv fn history_cell(rows: bsqlite.RowSet, i: u64) -> str fails { Problem } {
+priv fn history_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { Problem } {
     let bad = Problem { message: "invalid history row" }
-    let cell = rows.cell(i, 0) ?? fail bad
+    let cell = rows.cell(i, col) ?? fail bad
     cell.as_str() ?? fail bad
 }
 
@@ -26,17 +26,32 @@ priv fn history_add(mut db: bsqlite.Database, section: str, app: str, payload: s
     let _ = db.exec_params("INSERT INTO records(section,app,payload) VALUES(?,?,?)", values.view_of())?
 }
 
+/// A source stamp alone cannot detect a missing or damaged table. Include
+/// length-framed cells in display order, including the app filter keys.
+priv fn history_checksum(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let hash = std.crypto.Sha256.new()
+    let rows = db.query("SELECT section,app,payload FROM records ORDER BY id")?
+    for i in 0..rows.len() {
+        for col in 0..3 {
+            let text = history_cell(rows, i, col)?
+            hash.update(std.bytes.of_str("${text.len()}:"))
+            hash.update(std.bytes.of_str(text))
+        }
+    }
+    std.enc.hex_32(hash.finish())
+}
+
 priv fn history_sync(mut db: bsqlite.Database, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem, bsqlite.Error } {
     let events = history_source(dir, "events.jsonl")?
     let searches = history_source(dir, "searches.jsonl")?
     let reviews = history_source(dir, "review.json")?
     let queue = history_source(dir, "tidy-queue.json")?
-    let stamp = "v1:${digest(events)}:${digest(searches)}:${digest(reviews)}:${digest(queue)}"
+    let stamp = "v2:${digest(events)}:${digest(searches)}:${digest(reviews)}:${digest(queue)}"
     let _ = db.exec("BEGIN; CREATE TABLE IF NOT EXISTS snapshot(stamp TEXT); CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, section TEXT, app TEXT, payload TEXT)")?
     let prior = db.query("SELECT stamp FROM snapshot")?
-    if prior.len() == 1 && history_cell(prior, 0)? == stamp {
-        let _ = db.exec("COMMIT")?
-        return
+    if prior.len() == 1 {
+        let saved = history_cell(prior, 0, 0)?
+        if saved.starts_with("$stamp:") && saved == "$stamp:${history_checksum(mut db)?}" { return }
     }
     let _ = db.exec("DELETE FROM records; DELETE FROM snapshot")?
     for line in events.split("\n") {
@@ -58,9 +73,8 @@ priv fn history_sync(mut db: bsqlite.Database, dir: str) needs { std.sys.Fs } fa
         if state.job != "queue" { fail Problem { message: "wrong job in tidy-queue.json" } }
         for mark in state.marks { history_add(mut db, "retries", mark.key.split(":")[0], std.json.encode(mark))? }
     }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(stamp)]
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("$stamp:${history_checksum(mut db)?}")]
     let _ = db.exec_params("INSERT INTO snapshot VALUES(?)", params.view_of())?
-    let _ = db.exec("COMMIT")?
 }
 
 priv fn history_query(o: Options, path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem, bsqlite.Error } {
@@ -74,27 +88,41 @@ priv fn history_query(o: Options, path: str) -> str needs { std.sys.Fs, std.sys.
     let result = "["
     for i in 0..rows.len() {
         if i > 0 { result.push(",") }
-        result.push(history_cell(rows, i)?)
+        result.push(history_cell(rows, i, 0)?)
     }
     result.push("]\n")
+    // Do not publish a replacement if the actual read failed.
+    let _ = db.exec("COMMIT")?
     result
 }
 
-priv fn run_history(o: Options) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
+/// Check the owner, mode and link count from the same non-following stat.
+/// Never chmod or truncate a pre-existing file to make it pass admission.
+priv fn history_private(path: str, directory: bool) needs { std.os.Libc } fails { Problem } {
+    let bad = Problem { message: "history requires owner-only directories (0700) and single-link files (0600)" }
+    let uid = std.os.current_euid() ?? fail bad
+    let st = std.os.lstat(path) ?? fail bad
+    if std.sys.stat_uid(st) != uid { fail bad }
+    let info = std.sys.stat_meta(st)
+    if directory {
+        if info.kind != .Dir || (info.mode & 0o7777) != 0o700 { fail bad }
+    } else if info.kind != .File || (info.mode & 0o7777) != 0o600 || info.nlink != 1 { fail bad }
+}
+
+priv fn run_history(o: Options) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
     if !words("events searches reviews retries").contains(o.args[0].clone()) { fail Usage { message: "unknown history section" } }
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)
     let dir = "${o.state}/history"
     state_dir(dir)?
-    let info = std.sys.Fs.lstat(dir)?
-    if info.kind != .Dir || (info.mode & 0o077) != 0 { fail Problem { message: "history requires a private directory" } }
+    history_private(dir, true)?
     let path = "$dir/index.sqlite"
     if !std.sys.Fs.exists(path)? {
         let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
         std.sys.Fs.close(move file)?
     }
-    if std.sys.Fs.lstat(path)?.kind != .File { fail Problem { message: "invalid history file" } }
+    history_private(path, false)?
     let result = history_query(o, path) catch {
         Problem { message, .. } => { fail Problem { message: message.clone() } }
         _ => { fail Problem { message: "cannot refresh or query history database" } }

@@ -78,7 +78,7 @@ priv fn parse_request(head: str, own: str, allowed: Vec<str>) -> Request fails {
         if key == "host" { host = std.text.lower(value) }
         else if key == "transfer-encoding" { fail bad }
         else if key == "content-length" {
-            req.length = number(value)
+            req.length = hemocore.http.content_length(decimal_digits(value), std.u64.MAX) ?? fail bad
             if req.length == std.u64.MAX { fail bad }
             if req.length > 4096 { fail Problem { code: 413, message: "body too large" } }
         } else if key == "content-type" { json = std.text.lower(value.split(";")[0].trim()) == "application/json" }
@@ -101,10 +101,15 @@ priv fn parse_request(head: str, own: str, allowed: Vec<str>) -> Request fails {
     req
 }
 
+/// Preserve leading-zero decimal inputs even beyond the core's 20-digit bound.
+priv fn decimal_digits(text: str) -> str {
+    let i: u64 = 0
+    while text.len() > i + 1 && text.byte(i) == '0' { i += 1 }
+    text[i..].clone()
+}
+
 priv fn number(text: str) -> u64 {
-    if text.is_empty() { return std.u64.MAX }
-    for i in 0..text.len() { if text.byte(i) < '0' || text.byte(i) > '9' { return std.u64.MAX } }
-    std.num.parse_u64(text) ?? std.u64.MAX
+    hemocore.config.bounded(decimal_digits(text), 0, std.u64.MAX) ?? std.u64.MAX
 }
 
 priv fn alnum(c: u8, stack: bool) -> bool {

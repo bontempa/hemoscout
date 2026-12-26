@@ -76,6 +76,37 @@ class History(Case):
             f.truncate(33554433)
         self.cli("history", "events", code=1)
 
+    def test_snapshot_rows_are_checked_even_when_sources_are_unchanged(self):
+        self.seed([search(3), search(4)])
+        expected = self.query("searches")
+        for sql in ("DELETE FROM records WHERE id=1", "UPDATE records SET payload='null'",
+                    "UPDATE records SET app='other'", "DROP TABLE records"):
+            with closing(sqlite3.connect(self.state / "history/index.sqlite")) as db:
+                db.execute(sql)
+                db.commit()
+            self.assertEqual(self.query("searches", "radarr"), expected)
+
+    def test_private_database_rejects_aliases_and_unsafe_modes(self):
+        self.seed([search(9)])
+        self.query("searches")
+        path = self.state / "history/index.sqlite"
+        saved = path.read_bytes()
+        for mode in (0o644, 0o660, 0o700):
+            path.chmod(mode)
+            self.assertEqual(self.cli("history", "searches", code=1)[0], "")
+            self.assertEqual(path.stat().st_mode & 0o777, mode)
+        path.chmod(0o600)
+        alias = self.root / "external"
+        alias.hardlink_to(path)
+        self.cli("history", "searches", code=1)
+        path.unlink()
+        path.symlink_to(alias)
+        self.cli("history", "searches", code=1)
+        self.assertEqual(alias.read_bytes(), saved)
+        path.unlink()
+        alias.rename(path)
+        self.assertEqual(self.query("searches"), self.ledger())
+
     def test_filtered_limit(self):
         self.seed([event(i) for i in range(203)] + [event(300, app="sonarr")], "events.jsonl")
         self.assertEqual(self.query("events", "radarr"), self.lines()[-2:-202:-1])

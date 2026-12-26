@@ -54,6 +54,10 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 
 `--config FILE` and `--state DIR` pick other locations. The exit code is 0 for success, 1 for failure and 2 for a wrong command line or settings file.
 
+Set `HEMOSCOUT_LOG_JSON=1` before starting `serve` to send startup and scheduler
+warning messages to stderr as JSON with redacted details. This does not change
+activity records, API responses, or CLI output. The default is plain text.
+
 ## Local history (optional)
 
 `hemoscout history events|searches|reviews|retries [APP]` refreshes a private
@@ -68,7 +72,10 @@ Blood's `bsqlite`. Later calls refresh changed state under the normal writer
 lock. This is a snapshot, **not an archive**: source retention and compaction
 apply. No requests, hooks, imports or replays occur. The scheduler and review
 commands still use the original JSON files exclusively. Back those up, not the
-index. Keep the directory private: the index contains titles and notes.
+index. Use a trusted state directory: `history/` must be owned by the running
+user with mode 0700, and `index.sqlite` must be owned by that user with mode
+0600, a regular file with one link. The command refuses unsafe files instead
+of silently changing their permissions.
 
 If a source is malformed or exceeds 32 MiB, or the database cannot be updated,
 the command fails rather than serving stale data. To rebuild a damaged index,

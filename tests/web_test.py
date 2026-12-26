@@ -2,6 +2,7 @@
 
 import http.client
 import json
+import select
 import socket
 import threading
 import time
@@ -251,6 +252,19 @@ class Web(Case):
             review = [{"key": "cloud", "app": "radarr", "title": "Ferry <x>"}]
             self.seed([review], "review.json")
             self.assertEqual(self.get("/api/review"), review)
+
+    def test_structured_startup_redacts_address(self):
+        self.env["HEMOSCOUT_LOG_JSON"] = "true"
+        with self.serving() as proc:
+            self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+            line = proc.stderr.readline().decode()
+            report = json.loads(line)
+            self.assertEqual((report["event"], report["status"], report["detail"]),
+                             ("startup", 200, "[redacted]"))
+            self.assertGreaterEqual(report["elapsed_ms"], 0)
+            self.assertNotIn(self.host, line)
+            self.assertNotIn(self.token, line)
+            self.assertEqual(self.request("/health", auth=False)[1], b"ok")
 
     def test_fuzzy_title_is_display_only(self):
         with self.serving():

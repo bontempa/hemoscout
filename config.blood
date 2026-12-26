@@ -12,9 +12,12 @@ priv fn words(text: str) -> Vec<str> {
 priv fn bad_line(n: u64, why: str) -> Usage { Usage { message: "line $n: $why" } }
 
 priv fn whole(text: str, n: u64, low: u64, high: u64) -> u64 fails { Usage } {
-    let v = std.num.parse_u64(text) ?? fail bad_line(n, "expected a whole number")
-    if v < low || v > high { fail bad_line(n, "expected a number from $low to $high") }
-    v
+    // Settings (unlike HTTP) historically allow one leading plus.
+    let raw = if text.starts_with("+") { text[1..].clone() } else { text.clone() }
+    let digits = decimal_digits(raw)
+    if hemocore.config.bounded(digits, low, high) is .Some(value) { return value }
+    if !hemocore.config.bounded(digits, 0, std.u64.MAX).is_some() { fail bad_line(n, "expected a whole number") }
+    fail bad_line(n, "expected a number from $low to $high")
 }
 
 priv fn yes_no(text: str, n: u64) -> bool fails { Usage } {
