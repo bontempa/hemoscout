@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import store_fixture as store
 import os
 import secrets
 import signal
@@ -203,7 +204,11 @@ class Handler(BaseHTTPRequestHandler):
             call = (self.command, path, q, body)
             if self.command != "GET":
                 f = self.server.journal
-                a.before.append(f.read_bytes() if f.is_file() else b"")
+                if (f.parent / store.DB).exists():
+                    journal = store.rows(f.parent, 'searches')
+                    a.before.append(b''.join(json.dumps(row).encode() + b'\n' for row in journal))
+                else:
+                    a.before.append(f.read_bytes() if f.is_file() else b"")
                 a.writes.append(call)
             a.calls.append(call)
             fault = a.fault.get(path)
@@ -331,14 +336,23 @@ class Case(unittest.TestCase):
 
     def seed(self, rows, file="searches.jsonl"):
         self.state.mkdir(mode=0o700, exist_ok=True)
+        if file in store.SECTIONS and (self.state / store.DB).exists():
+            store.replace(self.state, store.SECTIONS[file], rows[0] if file == 'review.json' else rows)
+            return
         with (self.state / file).open("w") as f:
             for row in rows:
                 print(row if isinstance(row, str) else json.dumps(row), file=f)
 
     def lines(self, file="events.jsonl"):
-        return [json.loads(x) for x in (self.state / file).read_text().splitlines()]
+        return store.rows(self.state, store.SECTIONS[file])
 
     def read(self, file):
+        if file == 'review.json':
+            return store.rows(self.state, 'reviews')
+        if file == 'tidy-queue.json':
+            state, = store.rows(self.state, 'queue')
+            state['marks'] = store.rows(self.state, 'retries')
+            return state
         return json.loads((self.state / file).read_text())
 
     def ledger(self):

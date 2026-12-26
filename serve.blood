@@ -5,7 +5,13 @@ priv fn close_signals(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
     std.sys.Signals.close(move w) ?? return
 }
 
-priv fn run_server(o: Options, _r: Rules) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, Usage, Problem } {
+priv fn prepare_server_store(dir: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let lock = take_lock(dir, 60)?
+    defer tidy_close(move lock)
+    ensure_store(dir)?
+}
+
+priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals } fails { std.sys.IoError, Usage, Problem } {
     let started = std.sys.Clock.now()
     let structured = hemocore.config.flag(std.sys.Env.var_non_empty("HEMOSCOUT_LOG_JSON") ?? "") ?? false
     // Keep the startup settings, not a path that may later point to different
@@ -17,6 +23,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.sys.Net, std.sys.Poll, std
     if s.token_file.is_empty() { fail Problem { message: "serve needs token_file in [server]" } }
     let token = read_token(s.token_file)?
     state_dir(o.state)?
+    prepare_server_store(o.state)?
     let temp = "${o.state}/.settings-${random_hex()?}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,0o600)?
     defer std.sys.Fs.close_quiet(move fd)

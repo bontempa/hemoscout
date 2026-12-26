@@ -35,7 +35,6 @@ pub struct Server {
     pub output: str = ""
     pub warning: str = ""
     pub history: Vec<Event> = []
-    pub stamp: Option<std.sys.Stat> = .None
 }
 
 priv fn paused_apps(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {

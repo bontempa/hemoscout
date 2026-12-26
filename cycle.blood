@@ -21,7 +21,7 @@ struct Cycle {
     skipped: str = ""
 }
 
-priv fn cycle_event(c: Cycle, kind: str, action: str, item: Candidate, reason: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+priv fn cycle_event(c: Cycle, kind: str, action: str, item: Candidate, reason: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let e = Event { at: now_seconds(), app: c.status.app.clone(), kind: kind.clone(), action: action.clone(), item: item.id, label: item.label.clone(), reason: reason.clone(), cycle: c.id.clone(), trigger: c.trigger.clone() }
     append_event(c.dir, e)?
     let detail = if item.id == 0 { "" } else { " #${item.id} ${std.json.encode(item.label)}" }
@@ -61,14 +61,10 @@ priv fn command_body(tv: bool, id: u64) -> str {
     else { "{\"name\":\"MoviesSearch\",\"movieIds\":[$id]}" }
 }
 
-priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let s = Search { at: now_seconds(), app: a.name.clone(), kind: kind.clone(), item: item.id, live: a.live }
     if !c.dry {
-        // A torn final line must not swallow the next reservation. Do not
-        // replace a read-only journal by compacting before the first append.
-        let line = std.json.encode(s)
-        append_line(c.dir, "searches.jsonl", if c.book.partial { "\n$line" } else { line })?
-        c.book.partial = false
+        store_write(c.dir, StoreOp { section: "searches", write: true, append: true, data: std.json.encode(s) })?
         remember(mut c.book, s, s.at)
     }
     c.sent.insert(item.id)
@@ -108,7 +104,7 @@ struct Budget {
     deferred: u64 = 0
 }
 
-priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<Candidate>) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let order = if a.random && c.obs.good.len() > 0 { prioritized(c.obs, budget.kind, items) } else { items.clone() }
     for item in order {
         if budget.seen.contains(item.id) { continue }
@@ -157,10 +153,11 @@ priv fn configured_app(r: Rules, name: str) -> App fails { Usage } {
     fail Usage { message: "unknown app $name" }
 }
 
-priv fn import_searches(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
+priv fn import_searches(o: Options, r: Rules) -> u8 needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer std.sys.Fs.close_quiet(move lock)
+    ensure_store(o.state)?
     let now = now_seconds()
     let book = read_ledger(o.state, now)?
     let text = std.sys.Fs.read_text(o.args[0]) ?? fail Problem { message: "cannot read import file" }
@@ -203,11 +200,12 @@ priv fn print_status(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Std
     0
 }
 
-priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Usage, Problem, std.sys.IoError } {
+priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Usage, Problem, std.sys.IoError } {
     let a = configured_app(r, o.args[0])?
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer std.sys.Fs.close_quiet(move lock)
+    ensure_store(o.state)?
     let paused = paused_app(o.state, a.name)?
     if o.scheduled && paused { return 0 }
     let start = now_seconds()
@@ -254,7 +252,7 @@ priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs
 
 priv fn exhausted(b: Budget) -> bool { b.sent >= b.pass.batch || (b.pass.cap > 0 && b.hour >= b.pass.cap) }
 
-priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng: std.rand.Rng) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if !p.on { return }
     let first = wanted_page(a, key, kind, 1)?
     if kind == "missing" { c.status.missing = first.total } else { c.status.cutoff = first.total }
@@ -306,7 +304,7 @@ priv fn check_movies(mut c: Cycle, a: App, key: str, movies: Vec<Candidate>) nee
     }
 }
 
-priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if !a.upgrade.on { return }
     let budget = Budget { pass: a.upgrade.clone(), kind: "upgrade", hour: hour_used(c.book, a, "upgrade", now_seconds()) }
     // Moving on while the cap is used up would skip the same shows every time.
@@ -351,7 +349,7 @@ priv fn queue_size(a: App, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, s
     count.as_u64() ?? fail Problem { message: "queue unreadable" }
 }
 
-priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rng) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rng) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if scheduled && !a.hours.is_empty() {
         let wall = std.sys.Clock.wall()
         let secs = wall.ns / 1000000000 + std.sys.Clock.zone_offset(wall)?

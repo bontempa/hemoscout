@@ -28,7 +28,7 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
     Reply { status: "204 No Content", body: "", cookie }
 }
 
-priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
+priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
     let url = req.path.split("?")
     let path = url[0].clone()
     let now = now_seconds()
@@ -60,7 +60,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
         if req.post { return wrong }
         if kind == "overview" || kind == "events" { refresh_history(mut s)? }
         if kind == "overview" { return Reply { body: overview(s,now)? } }
-        if kind == "review" { return Reply { body: web_array("${s.options.state}/review.json")? } }
+        if kind == "review" { return Reply { body: store_read(s.options.state, "reviews")? } }
         if kind == "events" {
             let q = event_query(if url.len() > 1 { url[1].clone() } else { "" })?
             if !q.app.is_empty() && !has_app(s.rules,q.app) { return missing }

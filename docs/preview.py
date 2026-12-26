@@ -45,6 +45,5 @@ with (root / 'events.jsonl').open('w') as stream:
                 print(json.dumps(dict(at=now-day*86400-800, app=app, kind='missing',
                       action='searched', label='Orchard of Glass · '+str(k), item=k,
                       reason='Missing file', trigger='scheduled')), file=stream)
-    print('invalid line', file=stream)
     print(json.dumps(dict(at=now-10, app=apps[-1], kind='upgrade', action='would-search',
           label='<img src=x> · '+'W'*130, reason='Log only')), file=stream)

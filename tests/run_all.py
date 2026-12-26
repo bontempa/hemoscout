@@ -7,7 +7,7 @@ Interpretations of CONTRACT.md used by this independent suite:
   hot interval includes its start and excludes its end. No date skips grace.
   A pass never inherits another pass's cooldown. A failed pair ends in error.
 * A broken search line might have occupied one slot; ignoring it cannot grant
-  that slot. A damaged event is skipped. Count and age limits apply together.
+  that slot. Malformed legacy files stop migration. Count and age limits apply together.
   A status file carries next=0. Atomic replacement is observed by holding an
   old descriptor; crash tests cannot prove a physical fsync or power-loss safety.
 * Only-tags are OR; skip wins. Unresolved allow lists match nothing. Waiting

@@ -47,15 +47,19 @@ priv fn tidy_text(path: str, otherwise: str) -> str needs { std.sys.Fs } fails {
     std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read $path" }
 }
 
-priv fn tidy_state(dir: str, job: str) -> TidyState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn tidy_state(dir: str, job: str) -> TidyState needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let path = "$dir/tidy-$job.json"
-    let raw = tidy_text(path, std.json.encode(TidyState { job: job.clone() }))?
+    let raw = if job == "queue" { store_read(dir, "queue")? } else { tidy_text(path, std.json.encode(TidyState { job: job.clone() }))? }
     let state = std.json.decode<TidyState>(raw) ?? fail Problem { message: "damaged $path" }
     if state.job != job { fail Problem { message: "wrong job in $path" } }
     state
 }
 
-priv fn tidy_save(t: TidyRun) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn tidy_save(t: TidyRun) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if t.state.job == "queue" {
+        store_write(t.dir, StoreOp { section: "queue", write: true, data: std.json.encode(t.state) })?
+        return
+    }
     replace_file("${t.dir}/tidy-${t.state.job}.json", std.json.encode(t.state))?
 }
 
@@ -70,18 +74,18 @@ priv fn tidy_unavailable(message: str) -> str {
     if message.starts_with("no answer") || message.contains("took too long") || message.starts_with("HTTP 5") || message == "incomplete reply" { "offline" } else { "error" }
 }
 
-priv fn tidy_event(t: TidyRun, name: str, action: str, id: u64, label: str, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tidy_event(t: TidyRun, name: str, action: str, id: u64, label: str, reason: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let e = Event { at: now_seconds(), app: name.clone(), kind: t.state.job.clone(), action: action.clone(), item: id, label: label.clone(), reason: reason.clone(), trigger: t.trigger.clone() }
     append_event(t.dir, e)?
     emit("$name ${t.state.job} $action ${tidy_line(label)} ${tidy_line(reason)}\n")
 }
 
-priv fn tidy_action(mut t: TidyRun, name: str, id: u64, label: str, reason: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tidy_action(mut t: TidyRun, name: str, id: u64, label: str, reason: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     t.actions += 1
     tidy_event(t, name, if t.state.live { "done" } else { "would-do" }, id, label, reason)?
 }
 
-priv fn tidy_warning(mut t: TidyRun, name: str, reason: str, level: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tidy_warning(mut t: TidyRun, name: str, reason: str, level: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let message = "$name: $reason"
     if t.state.warnings.contains(message) { return }
     if level == "offline" { t.state.offline.push(name.clone()) }
@@ -175,7 +179,7 @@ priv fn trusted_settings(path: str, r: Rules, job: str) needs { std.sys.Fs } fai
     if st.kind != .File || (st.mode & 18) != 0 { fail Usage { message: "hook/reset needs a regular settings file not writable by group or others" } }
 }
 
-priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } {
+priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Signals } fails { Usage, Problem, std.sys.IoError } {
     let job = o.args[0].clone()
     let apps = tidy_apps(r, job)?
     if apps.is_empty() { return 0 }
@@ -184,6 +188,7 @@ priv fn run_tidy(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll, 
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)
+    ensure_store(o.state)?
     let prior = tidy_state(o.state, job)?
     let state = TidyState { job: job.clone(), live, checked: now_seconds(), marks: prior.marks.clone(), held: prior.held.clone(), held_read: prior.held_read.clone(), last_hook: prior.last_hook }
     let t = TidyRun { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, state, prior }

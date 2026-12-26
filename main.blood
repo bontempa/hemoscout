@@ -10,7 +10,7 @@ const HELP: str = """
       tidy queue|health|lists [--dry-run]
       check                          print problems that changed since the last check
       status [--json]
-      history events|searches|reviews|retries [APP]  refresh and query local history as JSON
+      history events|searches|reviews|retries [APP]  query local history as JSON
       review                         items that need a decision, as JSON
       review KEY handled|human|pending [NOTE]
       import-searches FILE           searches already made, one JSON object per line

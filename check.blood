@@ -12,7 +12,7 @@ struct CheckedState {
 }
 
 /// A scheduled job that started but never saved a result left no warning of its own.
-priv fn check_unfinished(dir: str, now: u64, apps: Vec<CheckedApp>) -> Vec<str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn check_unfinished(dir: str, now: u64, apps: Vec<CheckedApp>) -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let out: Vec<str> = []
     let starts = std.json.decode<Vec<Start>>(tidy_text("$dir/schedule.json", "[]")?) ?? fail Problem { message: "damaged schedule.json" }
     for s in starts {
@@ -25,7 +25,7 @@ priv fn check_unfinished(dir: str, now: u64, apps: Vec<CheckedApp>) -> Vec<str> 
     out
 }
 
-priv fn check_snapshot(r: Rules, dir: str, old: CheckedState) -> CheckedState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn check_snapshot(r: Rules, dir: str, old: CheckedState) -> CheckedState needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
     let next = CheckedState {}
     for a in r.apps {
         let raw = tidy_text("$dir/status-${a.name}.json", "")?
@@ -53,10 +53,11 @@ priv fn check_snapshot(r: Rules, dir: str, old: CheckedState) -> CheckedState ne
     next
 }
 
-priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn run_check(o: Options, r: Rules) -> u8 needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)
+    ensure_store(o.state)?
     let path = "${o.state}/checked.json"
     let raw = tidy_text(path, std.json.encode(CheckedState {}))?
     let old = std.json.decode<CheckedState>(raw) ?? fail Problem { message: "damaged checked.json" }

@@ -148,6 +148,22 @@ class Tidy(Case):
             (f,) = b["files"]
             self.assertEqual((f["seriesId"], f["episodeIds"], f["path"]), (7, [1], manual(1)["path"]))
 
+    def test_migrated_retries_and_hook_limit_are_not_replayed(self):
+        hook = self.recorder('notify')
+        self.job('queue', QUEUE + f'hook = {hook} ferry\n')
+        self.s.data['queue'] = [queued(1, MATCH, True)]
+        self.s.data['manualimport'] = [manual(1)]
+        mark = dict(key='sonarr:FAKE1', at=now() - 60)
+        self.seed([dict(job='queue', marks=[mark, mark], last_hook=now())], 'tidy-queue.json')
+        self.seed([[dict(app='sonarr', key=mark['key'], first_seen=now() - 7200,
+                         qid=1, downloadId='FAKE1', title='Polar Kite', messages=[])]], 'review.json')
+        self.cli('history', 'events')
+        self.assertFalse(self.s.calls or self.r.calls)
+        for _ in range(2):
+            self.tidy('queue')
+            self.unchanged()
+            self.assertEqual(json.loads(self.cli('history', 'retries', 'sonarr')[0]), [mark, mark])
+
     def test_import_disabled_and_manual_failure(self):
         self.s.data["queue"] = [queued(1, MATCH, True)]
         self.s.data["manualimport"] = [manual(1)]
@@ -176,8 +192,7 @@ class Tidy(Case):
                 return x - seconds if type(x) == int and now() - 172800 < x <= now() else x
 
             for name in ("tidy-queue.json", "review.json"):
-                if (self.state / name).exists():
-                    self.seed([older(self.read(name))], name)
+                self.seed([older(self.read(name))], name)
 
         age(3700)
         self.tidy("queue")
@@ -316,7 +331,7 @@ class Tidy(Case):
                 self.recorder("docker")
             text = self.tidy("health", code=(0, 1))
             text += self.check((0, 1))
-            if (self.state / "events.jsonl").exists():
+            if (self.state / "store/records.sqlite").exists():
                 text += json.dumps(self.lines())
             self.assertIn(name, text.lower())
             if self.log():

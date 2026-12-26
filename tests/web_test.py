@@ -200,11 +200,10 @@ class Web(Case):
             f"[tidy health]\napps = radarr\nlive = yes\nreset_indexers = yes\n"
             f"container.radarr = fake-nebula\ndatabase.radarr = {self.root}/fiction.db\n"
         )
-        files = [self.state / f"tidy-{job}.json" for job in ("queue", "health")]
         with self.serving(extra=extra):
-            until(lambda: all(f.exists() for f in files), 15)
-            for f in files:
-                saved = json.loads(f.read_text())
+            until(lambda: (self.state / 'tidy-health.json').exists() and self.get()['running'] is None, 15)
+            for job in ('queue', 'health'):
+                saved = self.read(f'tidy-{job}.json')
                 self.assertTrue(saved["ok"] and saved["live"], saved)
         # A settings file others can edit must not reach jobs that run commands.
         self.cfg.chmod(0o666)
@@ -249,9 +248,22 @@ class Web(Case):
             waiting = self.get("/api/waiting/radarr")
             self.assertEqual(waiting, self.read("waiting-radarr.json"))
             self.assertEqual(len(waiting), 2)
-            review = [{"key": "cloud", "app": "radarr", "title": "Ferry <x>"}]
+            review = [dict(key="cloud", app="radarr", title="Ferry <x>", qid=1, downloadId="abc", messages=[], first_seen=1)]
             self.seed([review], "review.json")
             self.assertEqual(self.get("/api/review"), review)
+
+    def test_review_cli_updates_running_dashboard(self):
+        review = dict(key='radarr:abc', app='radarr', title='Ferry', qid=1,
+                      downloadId='abc', messages=[], first_seen=1)
+        self.seed([[review]], 'review.json')
+        with self.serving():
+            self.assertEqual(self.get('/api/review')[0]['status'], 'pending')
+            self.cli('review', review['key'], 'human', 'hold')
+            row, = self.get('/api/review')
+            self.assertEqual((row['status'], row['note']), ('human', 'hold'))
+            self.assertEqual(json.loads((self.state / 'review.json').read_text()), [review])
+            (self.state / 'review.json').write_text('[]')
+            self.request('/api/review', 503)
 
     def test_structured_startup_redacts_address(self):
         self.env["HEMOSCOUT_LOG_JSON"] = "true"
@@ -287,7 +299,7 @@ class Web(Case):
                 event(212, at=t + 212, action="error"),
                 event(213, at=t + 213, kind="cutoff"),
             ]
-            self.seed(rows[:100] + ["{bad"] + rows[100:], "events.jsonl")
+            self.seed(rows, "events.jsonl")
             for query, expected, more in [
                 ("limit=1", rows[-1:], True),
                 ("limit=200", rows[-200:], True),

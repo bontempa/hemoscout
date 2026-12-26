@@ -1,9 +1,12 @@
 """Only local state and the stand-in server from fake_arr."""
 import json
 import sqlite3
+import threading
+import fcntl
 from contextlib import closing
 
-from fake_arr import Case, event, search
+from fake_arr import Case, event, search, movie, until
+from store_fixture import DB
 
 
 class History(Case):
@@ -31,37 +34,83 @@ class History(Case):
         self.assertEqual(self.query("retries", "radarr"), [])
         self.cli("review", "radarr:abc", "handled", "keep me")
         self.assertEqual(self.query("reviews"), self.read("review.json"))
-        self.seed([repeated])
-        self.assertEqual(self.query("searches"), [repeated])
         self.assertEqual(self.r.writes + self.s.writes, [])
-        with closing(sqlite3.connect(self.state / "history/index.sqlite")) as db:
+        with closing(sqlite3.connect(self.state / DB)) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
-            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone(), (5,))
+            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone(), (8,))
+        self.assertEqual(self.read('tidy-queue.json')['last_hook'], 100)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertEqual(self.query('searches'), self.ledger()[::-1])
+        (self.state / 'searches.jsonl').write_text('')
+        self.cli('history', 'events', code=1)
+        self.cli('run', 'radarr', code=1)
+        self.assertFalse(self.r.calls)
 
-    def test_failure_rolls_back_and_does_not_control_search(self):
+    def test_malformed_input_rolls_back_all_sections(self):
         self.seed([search(1)])
-        first = self.query("searches")
-        path = self.state / "history/index.sqlite"
-        self.seed([search(2), "{bad"])
-        self.assertEqual(self.cli("history", "searches", code=1)[0], "")
+        self.seed([dict(job='other')], 'tidy-queue.json')
+        self.cli('history', 'searches', code=1)
+        self.assertFalse((self.state / DB).exists())
+        self.assertFalse((self.state / 'store.version').exists())
+        self.seed([dict(job='queue')], 'tidy-queue.json')
+        self.assertEqual(len(self.query('searches')), 1)
+        self.assertFalse(self.r.calls)
+
+    def test_lock_corruption_and_absence_never_fall_back(self):
+        self.r.data['wanted/missing'] = [movie(2)]
+        self.seed([search(1)])
+        first = self.query('searches')
+        path = self.state / DB
         with closing(sqlite3.connect(path)) as db:
-            self.assertEqual([json.loads(r[0]) for r in db.execute("SELECT payload FROM records")], first)
-            db.execute("BEGIN EXCLUSIVE")
-            self.seed([search(3)])
-            self.assertEqual(self.cli("history", "searches", code=1)[0], "")
-        self.assertEqual(self.query("searches"), self.ledger())
-        path.write_bytes(b"broken database")
-        self.assertEqual(self.cli("history", "searches", code=1)[0], "")
-        self.cli("run", "radarr")
-        self.assertEqual(self.r.writes, [])
-        path.unlink()
-        self.assertEqual(self.query("searches"), self.ledger())
+            db.execute('BEGIN EXCLUSIVE')
+            self.cli('history', 'searches', code=1)
+            self.cli('run', 'radarr', code=1)
+        self.assertEqual(self.query('searches'), first)
+        saved = path.read_bytes()
+        for raw in (b'broken database', b'', None):
+            if raw is None:
+                path.unlink()
+            else:
+                path.write_bytes(raw)
+            self.cli('history', 'searches', code=1)
+            self.cli('run', 'radarr', code=1)
+        self.assertFalse(self.r.calls)
+        path.write_bytes(saved)
+        path.chmod(0o600)
+        self.assertEqual(self.query('searches'), first)
+        (self.state / 'store.version').unlink()
+        self.cli('run', 'radarr', code=1)
+        self.assertFalse(self.r.calls)
+
+    def test_lock_after_fetch_prevents_reservation_and_post(self):
+        self.r.data['wanted/missing'] = [movie(2)]
+        gate = threading.Event()
+        self.r.fault['wanted/missing'] = gate
+        proc = self.spawn('run', 'radarr')
+        try:
+            until(lambda: any(x[1] == 'wanted/missing' for x in self.r.calls))
+            with closing(sqlite3.connect(self.state / DB)) as db:
+                db.execute('BEGIN EXCLUSIVE')
+                gate.set()
+                self.finish(proc, 1)
+        finally:
+            gate.set()
+        self.commands([])
+        self.assertEqual(self.query('searches'), [])
+        with (self.state / 'store/lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.cli('run', 'radarr', code=1)
+        self.commands([])
+        self.cli('run', 'radarr')
+        self.commands([2])
+        self.assertFalse((self.state / 'searches.jsonl').exists())
+        self.assertFalse((self.state / 'events.jsonl').exists())
 
     def test_private_and_bounded(self):
         self.assertEqual(self.query("events"), [])
-        dbdir = self.state / "history"
+        dbdir = self.state / "store"
         self.assertEqual(dbdir.stat().st_mode & 0o777, 0o700)
-        self.assertEqual((dbdir / "index.sqlite").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((dbdir / "records.sqlite").stat().st_mode & 0o777, 0o600)
         dbdir.chmod(0o755)
         self.cli("history", "events", code=1)
         dbdir.chmod(0o700)
@@ -79,17 +128,22 @@ class History(Case):
     def test_snapshot_rows_are_checked_even_when_sources_are_unchanged(self):
         self.seed([search(3), search(4)])
         expected = self.query("searches")
+        saved = (self.state / DB).read_bytes()
         for sql in ("DELETE FROM records WHERE id=1", "UPDATE records SET payload='null'",
                     "UPDATE records SET app='other'", "DROP TABLE records"):
-            with closing(sqlite3.connect(self.state / "history/index.sqlite")) as db:
+            with closing(sqlite3.connect(self.state / "store/records.sqlite")) as db:
                 db.execute(sql)
                 db.commit()
+            self.cli("history", "searches", code=1)
+            self.cli("run", "radarr", code=1)
+            self.assertFalse(self.r.calls)
+            (self.state / DB).write_bytes(saved)
             self.assertEqual(self.query("searches", "radarr"), expected)
 
     def test_private_database_rejects_aliases_and_unsafe_modes(self):
         self.seed([search(9)])
         self.query("searches")
-        path = self.state / "history/index.sqlite"
+        path = self.state / "store/records.sqlite"
         saved = path.read_bytes()
         for mode in (0o644, 0o660, 0o700):
             path.chmod(mode)

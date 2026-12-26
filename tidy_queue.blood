@@ -157,7 +157,7 @@ priv fn queue_wait(a: App, key: str, body: str) needs { std.sys.Net, std.sys.Pol
     fail Problem { message: "import still running" }
 }
 
-priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item: ReviewItem, decision: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item: ReviewItem, decision: str) -> bool needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if decision == "review" { return false }
     if decision == "verify file" && !queue_has_file(a, key, row)? { return false }
     if decision == "preview" {
@@ -199,7 +199,7 @@ priv fn queue_item(a: App, row: std.json.Value, messages: Vec<str>, now: u64) ->
     ReviewItem { key: "${a.name}:$dl", app: a.name.clone(), qid: id, downloadId: dl, title: tidy_str(row, "title"), messages: first, first_seen: now }
 }
 
-priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<ReviewItem>, mut active: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<ReviewItem>, mut active: Vec<str>) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let key = read_key(a.key_file)?
     let records = queue_fetch(a, key)?
     let present: Vec<str> = []
@@ -238,7 +238,7 @@ priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<
     reviews = move keep
 }
 
-priv fn tidy_queue(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn tidy_queue(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let reviews = review_load(t.dir)?
     let active: Vec<str> = []
     for a in apps {

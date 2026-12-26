@@ -35,17 +35,8 @@ priv fn replace_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.
     tmp.commit_durable(.Stable)?
 }
 
-priv fn append_line(dir: str, file: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$dir/$file"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o600)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
-    std.sys.Fs.sync(fd, .Stable)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
-}
-
-priv fn append_event(dir: str, e: Event) needs { std.sys.Fs } fails { std.sys.IoError } {
-    append_line(dir, "events.jsonl", std.json.encode(e))?
+priv fn append_event(dir: str, e: Event) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    store_write(dir, StoreOp { section: "events", write: true, append: true, data: std.json.encode(e) })?
 }
 
 /// Keep real reservations across live -> preview -> live changes. Repeated
@@ -94,15 +85,12 @@ priv fn parse_ledger(text: str, now: u64) -> Ledger {
     book
 }
 
-priv fn read_ledger(dir: str, now: u64) -> Ledger needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
-    let path = "$dir/searches.jsonl"
-    if !std.sys.Fs.exists(path)? { return Ledger {} }
-    if std.sys.Fs.stat(path)?.kind != .File { fail Problem { message: "not a regular searches.jsonl file" } }
-    let text = std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read searches.jsonl" }
+priv fn read_ledger(dir: str, now: u64) -> Ledger needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    let text = store_read(dir, "searches")?
     parse_ledger(text, now)
 }
 
-priv fn compact_ledger(dir: str, book: Ledger, force: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn compact_ledger(dir: str, book: Ledger, force: bool) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     if !force && !book.partial && !book.unmarked && book.lines <= 20000 && book.lines <= book.latest.len() * 2 { return }
     let text = ""
     for s in book.repeats { text.push(std.json.encode(s)); text.push("\n") }
@@ -111,13 +99,11 @@ priv fn compact_ledger(dir: str, book: Ledger, force: bool) needs { std.sys.Fs }
         text.push(std.json.encode(Search { at, app: "-", kind: "damaged", item: 0 }))
         text.push("\n")
     }
-    replace_file("$dir/searches.jsonl", text)?
+    store_write(dir, StoreOp { section: "searches", write: true, data: text })?
 }
 
-priv fn compact_events(dir: str, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = "$dir/events.jsonl"
-    let raw = std.sys.Fs.read(path)?
-    let rows = std.text.from_utf8_lossy(raw).split("\n")
+priv fn compact_events(dir: str, now: u64) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let rows = store_read(dir, "events")?.split("\n")
     let keep: Vec<str> = []
     let i = rows.len()
     while i > 0 && keep.len() < 20000 {
@@ -129,7 +115,7 @@ priv fn compact_events(dir: str, now: u64) needs { std.sys.Fs } fails { std.sys.
     if keep.len() + 1 == rows.len() { return }
     let text = ""
     while (try keep.pop()) is .Ok(line) { text.push(line); text.push("\n") }
-    replace_file(path, text)?
+    store_write(dir, StoreOp { section: "events", write: true, data: text })?
 }
 
 priv fn latest_search(book: Ledger, a: App, kind: str, id: u64) -> Option<u64> {

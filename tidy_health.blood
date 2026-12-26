@@ -113,7 +113,7 @@ priv fn health_update(program: str, database: str, signals: std.sys.SignalWatche
     false
 }
 
-priv fn health_reset(mut t: TidyRun, name: str, container: str, database: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { Problem, std.sys.IoError } {
+priv fn health_reset(mut t: TidyRun, name: str, container: str, database: str) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Signals, std.sys.Process } fails { Problem, std.sys.IoError } {
     let docker = std.sys.which("docker", .BinaryOnly) ?? fail Problem { message: "docker not found on PATH" }
     let sqlite = std.sys.which("sqlite3", .BinaryOnly) ?? fail Problem { message: "sqlite3 not found on PATH" }
     if container.starts_with("-") || !database.starts_with("/") { fail Problem { message: "invalid container or database path" } }
@@ -149,7 +149,7 @@ priv fn health_verify(a: App, key: str) needs { std.sys.Net, std.sys.Poll, std.s
     fail Problem { message: "no answer after restart" }
 }
 
-priv fn health_app(mut t: TidyRun, r: Rules, a: App, p: HealthPolicy) needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn health_app(mut t: TidyRun, r: Rules, a: App, p: HealthPolicy) needs { std.sys.Random, std.os.Libc, std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let key = read_key(a.key_file) catch { Problem { message, .. } => { tidy_warning(mut t, a.name, message, "error")?; return } }
     let messages = health_read(a, key) catch { Problem { message, .. } => { tidy_warning(mut t, a.name, "health unavailable: $message", tidy_unavailable(message))?; return } }
     let plan = health_decision(p, messages, health_quiet(p))
@@ -176,7 +176,7 @@ priv fn health_app(mut t: TidyRun, r: Rules, a: App, p: HealthPolicy) needs { st
     tidy_action(mut t, a.name, 0, "", "reset indexers")?
 }
 
-priv fn tidy_health(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn tidy_health(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Random, std.os.Libc, std.sys.Signals, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let policy = health_policy(r)
     let recent: Vec<TidyMark> = []
     for m in t.state.marks { if t.state.checked < m.at || t.state.checked - m.at < 86400 { recent.push(m.clone()) } }

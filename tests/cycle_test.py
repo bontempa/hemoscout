@@ -82,7 +82,10 @@ class Cycle(Case):
         self.assertIn("4", events[-1]["reason"])
         self.assertEqual([x["kind"] for x in self.ledger()], ["missing", "missing", "cutoff", "upgrade"])
         self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o700)
-        for f in self.state.iterdir():
+        for f in self.state.rglob("*"):
+            if f.is_dir():
+                self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o700)
+                continue
             self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, f.name)
             if self.key.read_bytes() in f.read_bytes():
                 self.fail("credential leaked to state")
@@ -339,10 +342,10 @@ class Cycle(Case):
         self.assertEqual([x["live"] for x in self.ledger()], [False])
         self.assertEqual(self.status()["waiting"], 1)
         self.configure(missing_per_hour=1)
-        before = (self.state / "searches.jsonl").read_bytes()
+        before = self.ledger()
         self.run_app("--dry-run")
         self.commands([])
-        self.assertEqual((self.state / "searches.jsonl").read_bytes(), before)
+        self.assertEqual(self.ledger(), before)
         self.assertEqual([e["action"] for e in self.lines() if e["kind"] == "missing"], ["would-search"] * 2)
         self.run_app()
         self.commands([1])
@@ -403,8 +406,8 @@ class Cycle(Case):
 
     def test_unreadable_or_unappendable_searches(self):
         self.r.data[M] = [movie(1)]
-        self.seed([])
-        f = self.state / "searches.jsonl"
+        self.cli("history", "events")
+        f = self.state / "store/records.sqlite"
         for mode in (0o200, 0o400):
             f.chmod(mode)
             self.run_app(code=1)
@@ -530,7 +533,8 @@ class Cycle(Case):
         f = self.state / "searches.jsonl"
         with f.open() as old:
             self.run_app()
-            self.assertNotEqual(os.fstat(old.fileno()).st_ino, f.stat().st_ino)
+            self.assertEqual(os.fstat(old.fileno()).st_ino, f.stat().st_ino)
+            self.assertEqual(old.read(), f.read_text())
         self.commands([1])
         self.assertLessEqual(len(self.ledger()), 3)
         self.assertEqual({x["item"] for x in self.ledger()}, {1, 2})
@@ -538,7 +542,7 @@ class Cycle(Case):
     def test_large_history_and_event_retention(self):
         self.seed([search(i, at=now() - 7200) for i in range(1, 20001)] + [search(1)])
         self.seed(
-            [event(i) for i in range(1, 20004)] + ["broken", event(77, at=now() - 31 * 86400)], "events.jsonl"
+            [event(i) for i in range(1, 20004)] + [event(77, at=now() - 31 * 86400)], "events.jsonl"
         )
         self.run_app()
         self.assertEqual(len(self.ledger()), 20000)

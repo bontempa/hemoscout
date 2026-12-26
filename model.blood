@@ -58,7 +58,7 @@ pub struct Rules {
     pub tidy: Vec<Entry> = []
 }
 
-/// One line of events.jsonl.
+/// A stored event.
 /// kind: missing | cutoff | upgrade | cycle | queue | health | lists
 /// action: searched | would-search | skipped | done | would-do | error | info
 @derive(std.Json)
@@ -74,7 +74,7 @@ pub struct Event {
     pub trigger: str = "scheduled"
 }
 
-/// The last time an item was searched in one pass. One line of searches.jsonl.
+/// The last time an item was searched in one pass.
 @derive(std.Json)
 pub struct Search {
     pub at: u64

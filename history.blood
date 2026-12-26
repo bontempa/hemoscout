@@ -1,18 +1,17 @@
-/// Lazy, disposable projection. Never read by the scheduler or action paths.
 namespace hemoscout
 
-priv fn history_source(dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn history_source(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
     let path = "$dir/$name"
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
         std.sys.IoError { kind, .. } => {
-            if kind == .NotFound { return "" }
+            if kind == .NotFound { return .None }
             fail Problem { message: "cannot open $name" }
         }
     }
     defer std.sys.Fs.close_quiet(move fd)
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 33554432)?
     if bytes.view_of().len == 0 && name.ends_with(".json") { fail Problem { message: "empty $name" } }
-    std.text.from_utf8_slice(bytes.view_of()) ?? fail Problem { message: "invalid UTF-8 in $name" }
+    .Some(std.text.from_utf8_slice(bytes.view_of()) ?? fail Problem { message: "invalid UTF-8 in $name" })
 }
 
 priv fn history_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { Problem } {
@@ -41,61 +40,6 @@ priv fn history_checksum(mut db: bsqlite.Database) -> str needs { std.sys.Fs } f
     std.enc.hex_32(hash.finish())
 }
 
-priv fn history_sync(mut db: bsqlite.Database, dir: str) needs { std.sys.Fs } fails { std.sys.IoError, Problem, bsqlite.Error } {
-    let events = history_source(dir, "events.jsonl")?
-    let searches = history_source(dir, "searches.jsonl")?
-    let reviews = history_source(dir, "review.json")?
-    let queue = history_source(dir, "tidy-queue.json")?
-    let stamp = "v2:${digest(events)}:${digest(searches)}:${digest(reviews)}:${digest(queue)}"
-    let _ = db.exec("BEGIN; CREATE TABLE IF NOT EXISTS snapshot(stamp TEXT); CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, section TEXT, app TEXT, payload TEXT)")?
-    let prior = db.query("SELECT stamp FROM snapshot")?
-    if prior.len() == 1 {
-        let saved = history_cell(prior, 0, 0)?
-        if saved.starts_with("$stamp:") && saved == "$stamp:${history_checksum(mut db)?}" { return }
-    }
-    let _ = db.exec("DELETE FROM records; DELETE FROM snapshot")?
-    for line in events.split("\n") {
-        if line.trim().is_empty() { continue }
-        let e = std.json.decode<Event>(line) ?? fail Problem { message: "damaged events.jsonl" }
-        history_add(mut db, "events", e.app, std.json.encode(e))?
-    }
-    for line in searches.split("\n") {
-        if line.trim().is_empty() { continue }
-        let s = std.json.decode<Search>(line) ?? fail Problem { message: "damaged searches.jsonl" }
-        history_add(mut db, "searches", s.app, std.json.encode(s))?
-    }
-    if !reviews.is_empty() {
-        let rows = std.json.decode<Vec<ReviewItem>>(reviews) ?? fail Problem { message: "damaged review.json" }
-        for row in rows { history_add(mut db, "reviews", row.app, std.json.encode(row))? }
-    }
-    if !queue.is_empty() {
-        let state = std.json.decode<TidyState>(queue) ?? fail Problem { message: "damaged tidy-queue.json" }
-        if state.job != "queue" { fail Problem { message: "wrong job in tidy-queue.json" } }
-        for mark in state.marks { history_add(mut db, "retries", mark.key.split(":")[0], std.json.encode(mark))? }
-    }
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("$stamp:${history_checksum(mut db)?}")]
-    let _ = db.exec_params("INSERT INTO snapshot VALUES(?)", params.view_of())?
-}
-
-priv fn history_query(o: Options, path: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Problem, bsqlite.Error } {
-    let key = std.crypto.SipKey.random() ?? fail Problem { message: "cannot seed history database" }
-    let db = bsqlite.Database.open_rw_with_key(path, key)?
-    defer bsqlite.Database.close(move db)
-    history_sync(mut db, o.state)?
-    let app = if o.args.len() == 2 { o.args[1].clone() } else { "" }
-    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(o.args[0]), bsqlite.OwnedVal.text(app)]
-    let rows = db.query_params("SELECT payload FROM records WHERE section=?1 AND (?2='' OR app=?2) ORDER BY id DESC LIMIT 200", values.view_of())?
-    let result = "["
-    for i in 0..rows.len() {
-        if i > 0 { result.push(",") }
-        result.push(history_cell(rows, i, 0)?)
-    }
-    result.push("]\n")
-    // Do not publish a replacement if the actual read failed.
-    let _ = db.exec("COMMIT")?
-    result
-}
-
 /// Check the owner, mode and link count from the same non-following stat.
 /// Never chmod or truncate a pre-existing file to make it pass admission.
 priv fn history_private(path: str, directory: bool) needs { std.os.Libc } fails { Problem } {
@@ -109,24 +53,206 @@ priv fn history_private(path: str, directory: bool) needs { std.os.Libc } fails 
     } else if info.kind != .File || (info.mode & 0o7777) != 0o600 || info.nlink != 1 { fail bad }
 }
 
-priv fn run_history(o: Options) -> u8 needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
+/// The four legacy files stay frozen. A changed or newly-created journal
+/// means an old writer may have run; never merge divergent reservations.
+struct Sources {
+    events: str
+    searches: str
+    reviews: str
+    queue: str
+    stamp: str
+}
+
+priv fn source_stamp(source: Option<str>) -> str {
+    if source is .Some(text) { return ":${digest(text)}" }
+    ":-"
+}
+
+priv fn legacy(dir: str) -> Sources needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let events = history_source(dir, "events.jsonl")?
+    let searches = history_source(dir, "searches.jsonl")?
+    let reviews = history_source(dir, "review.json")?
+    let queue = history_source(dir, "tidy-queue.json")?
+    let stamp = "v1"
+    stamp.push(source_stamp(events))
+    stamp.push(source_stamp(searches))
+    stamp.push(source_stamp(reviews))
+    stamp.push(source_stamp(queue))
+    Sources { events: events ?? "", searches: searches ?? "", reviews: reviews ?? "[]", queue: queue ?? std.json.encode(TidyState { job: "queue" }), stamp }
+}
+
+/// One row per occurrence, including duplicate reservations. Queue metadata
+/// and marks are always replaced in the same transaction.
+priv fn insert_rows(mut db: bsqlite.Database, section: str, data: str) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    if section == "reviews" {
+        let rows = std.json.decode<Vec<ReviewItem>>(data) ?? fail Problem { message: "damaged review.json" }
+        for row in rows { history_add(mut db, section, row.app, std.json.encode(row))? }
+        return
+    }
+    if section == "queue" {
+        let state = std.json.decode<TidyState>(data) ?? fail Problem { message: "damaged tidy-queue.json" }
+        if state.job != "queue" { fail Problem { message: "wrong job in tidy-queue.json" } }
+        for mark in state.marks { history_add(mut db, "retries", mark.key.split(":")[0], std.json.encode(mark))? }
+        state.marks = []
+        history_add(mut db, section, "", std.json.encode(state))?
+        return
+    }
+    for line in data.split("\n") {
+        if line.trim().is_empty() { continue }
+        if section == "events" {
+            let e = std.json.decode<Event>(line) ?? fail Problem { message: "damaged events.jsonl" }
+            history_add(mut db, section, e.app, std.json.encode(e))?
+        } else {
+            let bad = Problem { message: "damaged searches.jsonl" }
+            let s = std.json.decode<Search>(line) ?? fail bad
+            if s.kind != "damaged" && (!search_kind(s.kind) || s.item == 0 || s.app.is_empty()) { fail bad }
+            history_add(mut db, section, s.app, std.json.encode(s))?
+        }
+    }
+}
+
+priv fn seal(mut db: bsqlite.Database, marker: str) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("$marker:${history_checksum(mut db)?}")]
+    let _ = db.exec("DELETE FROM snapshot")?
+    let _ = db.exec_params("INSERT INTO snapshot VALUES(?)", params.view_of())?
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn store_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Problem } {
+    std.crypto.SipKey.random() ?? fail Problem { message: "cannot seed history database" }
+}
+
+priv fn migrate_store(path: str, source: Sources, marker: str) needs { std.sys.Random, std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let db = bsqlite.Database.open_rw_with_key(path, store_key()?)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN; CREATE TABLE snapshot(stamp TEXT); CREATE TABLE records(id INTEGER PRIMARY KEY, section TEXT, app TEXT, payload TEXT)")?
+    insert_rows(mut db, "events", source.events)?
+    insert_rows(mut db, "searches", source.searches)?
+    insert_rows(mut db, "reviews", source.reviews)?
+    insert_rows(mut db, "queue", source.queue)?
+    seal(mut db, marker)?
+}
+
+/// Only called with the engine flock held. Never recreate a missing database
+/// after cutover. A failed initial transaction has no published authority.
+priv fn ensure_store(dir: str) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    history_private(dir, true)?
+    let folder = "$dir/store"
+    let path = "$folder/records.sqlite"
+    let flag = "$dir/store.version"
+    if !std.sys.Fs.exists(flag)? {
+        state_dir(folder)?
+        history_private(folder, true)?
+        if std.sys.Fs.exists(path)? { fail Problem { message: "missing store.version; restore matching backup" } }
+        let source = legacy(dir)?
+        let id = random_hex()?
+        let marker = "${source.stamp}:$id"
+        let tmp = "$folder/migrate-$id"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600)?
+        std.sys.Fs.close(move fd)?
+        migrate_store(tmp, source, marker) catch {
+            Problem { message, .. } => { std.sys.Fs.remove(tmp)?; fail Problem { message: message.clone() } }
+            _ => fail Problem { message: "history migration failed" }
+        }
+        std.sys.Fs.rename(tmp, path)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        replace_file(flag, marker)?
+    }
+    let _ = store_read(dir, "queue")?
+}
+
+struct StoreOp {
+    section: str
+    app: str = ""
+    history: bool = false
+    write: bool = false
+    append: bool = false
+    data: str = ""
+    reviews: Option<str> = .None
+}
+
+priv fn payloads(mut db: bsqlite.Database, op: StoreOp) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(op.section), bsqlite.OwnedVal.text(op.app)]
+    let order = if op.history { "DESC LIMIT 200" } else { "ASC" }
+    let rows = db.query_params("SELECT payload FROM records WHERE section=?1 AND (?2='' OR app=?2) ORDER BY id $order", values.view_of())?
+    let lines = !op.history && (op.section == "events" || op.section == "searches")
+    let result = if lines { "" } else { "[" }
+    for i in 0..rows.len() {
+        if !lines && i > 0 { result.push(",") }
+        result.push(history_cell(rows, i, 0)?)
+        if lines { result.push("\n") }
+    }
+    if !lines { result.push("]") }
+    result
+}
+
+priv fn store_tx(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let path = "$dir/store/records.sqlite"
+    history_private("$dir/store", true)?
+    // Short lease independent of the job lock: web reads never wait for an Arr call.
+    let lease = take_lock("$dir/store", 2)?
+    defer tidy_close(move lease)
+    history_private(path, false)?
+    history_private("$dir/store.version", false)?
+    let bad = Problem { message: "invalid history database or migration marker" }
+    let marker = history_source(dir, "store.version")? ?? fail bad
+    if !marker.starts_with("${legacy(dir)?.stamp}:") { fail Problem { message: "legacy history changed after migration; stop old writers and reconcile" } }
+    let db = bsqlite.Database.open_rw_with_key(path, store_key()?)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let prior = db.query("SELECT stamp FROM snapshot")?
+    if prior.len() != 1 || history_cell(prior, 0, 0)? != "$marker:${history_checksum(mut db)?}" { fail bad }
+    if op.write {
+        if !op.append {
+            let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(op.section)]
+            let _ = db.exec_params("DELETE FROM records WHERE section=?", params.view_of())?
+            if op.section == "queue" { let _ = db.exec("DELETE FROM records WHERE section='retries'")? }
+        }
+        insert_rows(mut db, op.section, op.data)?
+        if op.reviews is .Some(rows) {
+            let _ = db.exec("DELETE FROM records WHERE section='reviews'")?
+            insert_rows(mut db, "reviews", rows)?
+        }
+        seal(mut db, marker)?
+        return ""
+    }
+    let result = payloads(mut db, op)?
+    if op.section == "queue" {
+        let rows = std.json.decode<Vec<TidyState>>(result) ?? fail bad
+        if rows.len() != 1 || rows[0].job != "queue" { fail bad }
+        let state = rows[0].clone()
+        state.marks = std.json.decode<Vec<TidyMark>>(payloads(mut db, StoreOp { section: "retries" })?) ?? fail bad
+        result = std.json.encode(state)
+    }
+    let _ = db.exec("COMMIT")?
+    result
+}
+
+priv fn store_query(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    store_tx(dir, op) catch {
+        Problem { message, .. } => fail Problem { message: message.clone() }
+        _ => fail Problem { message: "history database busy, unreadable or damaged" }
+    }
+}
+
+priv fn store_read(dir: str, section: str) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    store_query(dir, StoreOp { section: section.clone() })?
+}
+
+/// Storage faults must escape per-item Problem handlers, never be treated
+/// as recoverable Arr errors or trigger another action in the same job.
+priv fn store_write(dir: str, op: StoreOp) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = store_tx(dir, op) ?? fail std.sys.IoError { kind: .Invalid, path: "$dir/store/records.sqlite" }
+}
+
+priv fn run_history(o: Options) -> u8 needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Usage, Problem, std.sys.IoError } {
     if !words("events searches reviews retries").contains(o.args[0].clone()) { fail Usage { message: "unknown history section" } }
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer tidy_close(move lock)
-    let dir = "${o.state}/history"
-    state_dir(dir)?
-    history_private(dir, true)?
-    let path = "$dir/index.sqlite"
-    if !std.sys.Fs.exists(path)? {
-        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
-        std.sys.Fs.close(move file)?
-    }
-    history_private(path, false)?
-    let result = history_query(o, path) catch {
-        Problem { message, .. } => { fail Problem { message: message.clone() } }
-        _ => { fail Problem { message: "cannot refresh or query history database" } }
-    }
-    emit(result)
+    ensure_store(o.state)?
+    let app = if o.args.len() == 2 { o.args[1].clone() } else { "" }
+    let result = store_query(o.state, StoreOp { section: o.args[0].clone(), app, history: true })?
+    emit("$result\n")
     0
 }
