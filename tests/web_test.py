@@ -252,6 +252,18 @@ class Web(Case):
             self.seed([review], "review.json")
             self.assertEqual(self.get("/api/review"), review)
 
+    def test_fuzzy_title_is_display_only(self):
+        with self.serving():
+            rows = [event(1, label="Moon Rise"), event(2, label="Blue"),
+                    event(3, label="MOON RIVER"), event(4, label="Moon Rock", action="error")]
+            self.seed(rows, "events.jsonl")
+            q = "/api/events?title=mn%20r&action=searched&limit=1"
+            self.assertEqual(self.get(q), dict(events=[rows[2]], more=True))
+            self.assertEqual(self.get(q + "&skip=1"), dict(events=[rows[0]], more=False))
+            self.assertEqual(self.get("/api/events?title=nope"), dict(events=[], more=False))
+            self.request("/api/events?title=" + "x" * 129, 400)
+            self.assertEqual(self.get("/api/events")["events"], rows[::-1])
+
     def test_event_filters_order_and_more(self):
         with self.serving(extra=self.app("sonarr")):
             t = now() - 300

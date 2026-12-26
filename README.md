@@ -23,6 +23,7 @@ Each search is saved to disk before it is sent, so a crash cannot repeat it. If 
 You need Blood 0.0.23, Clang 16 or newer, and LLD. hemoscout runs on Linux.
 
 ```sh
+blood pkg fetch
 blood test
 blood build hemoscout.main --release -o ./hemoscout
 ```
@@ -52,6 +53,27 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 | `new-token FILE` | write a random access token to a new private file |
 
 `--config FILE` and `--state DIR` pick other locations. The exit code is 0 for success, 1 for failure and 2 for a wrong command line or settings file.
+
+## Local history (optional)
+
+`hemoscout history events|searches|reviews|retries [APP]` refreshes a private
+SQLite snapshot and prints up to 200 matching rows as JSON, last file entry
+first. For example, `hemoscout history retries sonarr` lists the saved import
+attempts, including repeated reservations for the same download. `reviews`
+shows current decisions and hook counters, `events` includes queue actions and
+search results, and `searches` includes preview and live reservations.
+
+The first query creates `history/index.sqlite` under the state directory using
+Blood's `bsqlite`. Later calls refresh changed state under the normal writer
+lock. This is a snapshot, **not an archive**: source retention and compaction
+apply. No requests, hooks, imports or replays occur. The scheduler and review
+commands still use the original JSON files exclusively. Back those up, not the
+index. Keep the directory private: the index contains titles and notes.
+
+If a source is malformed or exceeds 32 MiB, or the database cannot be updated,
+the command fails rather than serving stale data. To rebuild a damaged index,
+move the whole `history` directory aside with no history commands running and
+query again. Do not edit the database or open it with another writer.
 
 ## Search settings
 

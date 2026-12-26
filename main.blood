@@ -10,6 +10,7 @@ const HELP: str = """
       tidy queue|health|lists [--dry-run]
       check                          print problems that changed since the last check
       status [--json]
+      history events|searches|reviews|retries [APP]  refresh and query local history as JSON
       review                         items that need a decision, as JSON
       review KEY handled|human|pending [NOTE]
       import-searches FILE           searches already made, one JSON object per line
@@ -55,6 +56,7 @@ priv fn parse_args(args: Vec<str>) -> Options fails { Usage } {
     let fits = match o.cmd {
         "serve" | "check" | "status" => n == 0
         "run" | "tidy" | "import-searches" | "new-token" => n == 1
+        "history" => n == 1 || n == 2
         "review" => n == 0 || n == 2 || n == 3
         _ => false
     }
@@ -74,6 +76,7 @@ priv fn execute(o: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clo
     if o.cmd == "--version" { emit("hemoscout $VERSION\n"); return 0 }
     if o.cmd == "new-token" { new_token(o.args[0])?; return 0 }
     let r = load_rules(o.config)?
+    if o.cmd == "history" { return run_history(o)? }
     if o.cmd == "serve" { run_server(o, r)?; return 0 }
     if o.cmd == "run" { return run_cycle(o, r)? }
     if o.cmd == "tidy" { return run_tidy(o, r)? }

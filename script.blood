@@ -185,10 +185,12 @@ function clearPages(){paging++;lastPage=null;$('#more').hidden=true;$('#events')
 async function activity(more=false){
   const id=++paging,params=new URLSearchParams();
   for(const k of ['app','kind','action'])params.set(k,$('#'+k).value);
+  if(titleFilter)params.set('title',titleFilter);
+  const eventsUrl=()=>'/api/events?'+params.toString().replaceAll('+','%20');
   if(more&&lastPage){
     const end=lastPage.at(-1).at;params.set('before',end+1);params.set('skip',lastPage.filter(x=>x.at===end).length);
   }
-  const result=await api('/api/events?'+params);
+  const result=await api(eventsUrl());
   if(id!==paging||!online)return;
   if(!more&&lastPage?.length>50){
     // Preserve loaded pages when the newest page has not moved. When it has,
@@ -198,7 +200,7 @@ async function activity(more=false){
       const end=result.events.at(-1).at;
       params.set('before',end+1);params.set('skip',result.events.filter(x=>x.at===end).length);
       params.set('limit',Math.min(200,lastPage.length-result.events.length));
-      const next=await api('/api/events?'+params);
+      const next=await api(eventsUrl());
       if(id!==paging||!online)return;
       result.events.push(...next.events);result.more=next.more;
     }
@@ -235,6 +237,8 @@ async function refresh(){
   }
 }
 $('#more').onclick=()=>activity(true).catch(e=>{if(online)text($('#notice'),e.message)});
+let titleFilter='';
+$('#title').onchange=()=>{titleFilter=$('#title').value;clearPages();refresh()};
 all('.filters select').forEach(el=>el.onchange=()=>{if(el.id!=='which')clearPages();refresh()});
 window.onhashchange=()=>{if(online){navigate();window.scrollTo(0,0);refresh()}};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&online)refresh()});

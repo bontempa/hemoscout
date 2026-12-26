@@ -23,3 +23,17 @@ for(const text of ['50 / 200 items inspected','150 unevaluated','6 on cooldown',
   '1. B · 4 grabs','2. A · 4 grabs','2 verified imports · 50%','eng 5.1 · fra 2ch — 5.1 / 7.1: yes'])assert.ok(root.text.includes(text),text);
 const old=new Element();fixture.insights(old,{app:'legacy'});assert.ok(old.text.includes('No pass evaluated'));
 console.log('Overview coverage, ranking, denominators, audio, legacy status: OK');
+
+// Commit a title filter and follow the continuation link in the real Activity code.
+const controls={'#title':{value:'m + r'},'#events':{replaceChildren(){}},'#more':{}};
+const requests=[];
+const activity={URLSearchParams,$:k=>controls[k]||{value:''},online:true,paging:0,keys:new Map(),
+  lastPage:null,entries(){},refresh(){activity.pending=activity.activity()},
+  api:async path=>{requests.push(path);return {events:[{at:30}],more:true}}};
+vm.runInNewContext(js.slice(js.indexOf('function clearPages('),js.indexOf('function navigate('))+
+  js.slice(js.indexOf('let titleFilter='),js.indexOf("all('.filters select')")),activity);
+controls['#title'].onchange();await activity.pending;await activity.activity(true);
+assert.equal(requests.length,2);
+for(const path of requests)assert.ok(path.includes('title=m%20%2B%20r'),path);
+assert.ok(requests[1].includes('before=31&skip=1'));
+console.log('Activity title encoding and pagination: OK');

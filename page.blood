@@ -28,7 +28,7 @@ const CONTENT: str = r##"</head><body>
 <article id="jobs"><h2>Housekeeping</h2><div id="tidy"></div></article></div>
 <div id="insights"></div>
 </section>
-<section hidden data-tab="activity"><h1>Activity</h1><div class="filters"><select aria-label="Filter by app" id="app"><option value="">All apps</option></select><select aria-label="Filter by kind" id="kind"><option value="">All kinds</option></select><select aria-label="Filter by action" id="action"><option value="">All actions</option></select></div><article id="events"></article><button id="more" hidden>Load more</button></section>
+<section hidden data-tab="activity"><h1>Activity</h1><div class="filters"><select aria-label="Filter by app" id="app"><option value="">All apps</option></select><select aria-label="Filter by kind" id="kind"><option value="">All kinds</option></select><select aria-label="Filter by action" id="action"><option value="">All actions</option></select><input type="search" id="title" aria-label="Filter by title" placeholder="Fuzzy title" maxlength="32"></div><article id="events"></article><button id="more" hidden>Load more</button></section>
 <section hidden data-tab="waiting"><h1>Waiting</h1><div class="filters"><select aria-label="Choose app" id="which"></select></div><article id="wait"></article></section>
 <section hidden data-tab="review"><h1>Needs you</h1><article id="items"></article></section>
 <section hidden data-tab="settings"><h1>Settings</h1><p>Make changes in the settings file, then restart hemoscout for them to take effect.</p><div id="limits"></div></section>

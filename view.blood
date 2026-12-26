@@ -26,6 +26,7 @@ priv fn refresh_history(mut s: Server) needs { std.sys.Fs } fails { Problem } {
 }
 
 pub struct EventQuery {
+    pub title: str = ""
     pub app: str = ""
     pub kind: str = ""
     pub action: str = ""
@@ -49,7 +50,11 @@ priv fn event_query(query: str) -> EventQuery fails { Problem } {
         if p.len() != 2 { fail bad }
         let v = ""
         std.enc.push_percent_decode(mut v,p[1]) ?? fail bad
-        if p[0] == "app" { q.app = v.clone() }
+        if p[0] == "title" {
+            if v.len() > 128 { fail bad }
+            q.title = v.trim().clone()
+        }
+        else if p[0] == "app" { q.app = v.clone() }
         else if p[0] == "kind" { q.kind = v.clone() }
         else if p[0] == "action" { q.action = v.clone() }
         else if p[0] == "limit" { q.limit = number(v) }
@@ -66,11 +71,13 @@ priv fn event_page(rows: Vec<Event>, q: EventQuery) -> EventPage {
     let page = EventPage {}
     let i = rows.len()
     let skip = q.skip
+    let matcher = fuzzy.Matcher.new(.Insensitive)
     while i > 0 {
         i -= 1
         if rows[i].at >= q.before || (!q.app.is_empty() && rows[i].app != q.app) { continue }
         if !q.kind.is_empty() && rows[i].kind != q.kind { continue }
         if !q.action.is_empty() && rows[i].action != q.action { continue }
+        if !q.title.is_empty() && matcher.score_only(std.bytes.of_str(q.title), std.bytes.of_str(rows[i].label)) is .None { continue }
         if skip > 0 { skip -= 1; continue }
         if page.events.len() == q.limit { page.more = true; break }
         page.events.push(rows[i].clone())
