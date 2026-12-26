@@ -1,0 +1,104 @@
+/// The dashboard has a short, high-volume window. Keep a separate, compact
+/// evidence set for decisions spanning several long cooldowns. No release,
+/// download, indexer, path, stream metadata or peer credentials belong here.
+namespace hemoscout
+
+@derive(std.Json, std.Eq)
+struct Evidence {
+    at: u64
+    kind: str
+    item: u64
+    series: u64 = 0
+    failed: bool = false
+    imported: bool = false
+    won: bool = false
+}
+
+priv fn group_key(e: Evidence) -> str {
+    if e.series > 0 { "${e.kind}:show:${e.series}" } else { "${e.kind}:${e.item}" }
+}
+
+/// Merge by (pass,item,time), short rows first so later verification can
+/// correct an earlier observation. Replaying either snapshot is idempotent.
+priv fn compact_learning(old: Vec<Evidence>, rows: Vec<Attempt>, now: u64) -> Vec<Evidence> {
+    let all: Vec<Evidence> = []
+    let groups = Set.new<str>()
+    for r in rows {
+        if r.at > now || !recent(r.at, now, 34560000) { continue }
+        all.push(Evidence { at: r.at, kind: r.kind.clone(), item: r.item, series: r.series, failed: r.failed, imported: r.imported, won: r.imported && !r.audio.tracks.is_empty() })
+    }
+    for e in old {
+        if e.at <= now && recent(e.at, now, 34560000) { all.push(e.clone()) }
+    }
+    for e in all { if e.won { groups.insert(group_key(e)) } }
+    all.sort_by(|a, b| b.at.cmp(a.at))
+    let seen = Set.new<str>()
+    let cleared = Set.new<str>()
+    let failures = Map.new<str, u64>()
+    let samples = Map.new<str, u64>()
+    let keep: Vec<Evidence> = []
+    for e in all {
+        if keep.len() >= 32768 { break }
+        let key = "${e.kind}:${e.item}"
+        let unique = "$key:${e.at}"
+        if seen.contains(unique) { continue }
+        seen.insert(unique)
+        let retain = false
+        if e.imported { cleared.insert(key.clone()) }
+        if e.failed && !cleared.contains(key) {
+            let count = failures.get_cloned(key) ?? 0
+            if count < 2 { failures.insert(key.clone(), count + 1); retain = true }
+        }
+        let group = group_key(e)
+        if groups.contains(group) {
+            let count = samples.get_cloned(group) ?? 0
+            if count < 8 { samples.insert(group, count + 1); retain = true }
+        }
+        if retain { keep.push(e.clone()) }
+    }
+    keep
+}
+
+priv fn learn(mut obs: Observations, rows: Vec<Evidence>) {
+    let winners = Map.new<str, u64>()
+    let totals = Map.new<str, u64>()
+    let failed = Set.new<str>()
+    let cleared = Set.new<str>()
+    for e in rows {
+        let key = "${e.kind}:${e.item}"
+        if e.imported { cleared.insert(key.clone()) }
+        if e.failed && !cleared.contains(key) {
+            if failed.contains(key) { obs.hold.insert(key.clone()) }
+            failed.insert(key)
+        }
+        let group = group_key(e)
+        let n = totals.get_cloned(group) ?? 0
+        if n >= 8 { continue }
+        totals.insert(group.clone(), n + 1)
+        if e.won {
+            let count = winners.get_cloned(group) ?? 0
+            winners.insert(group, count + 1)
+        }
+    }
+    for group in winners.keys_view() {
+        let wins = winners.get_cloned(group) ?? 0
+        if wins >= 2 && wins * 2 >= (totals.get_cloned(group) ?? 0) { obs.good.insert(group.clone()) }
+    }
+}
+
+priv fn refresh_learning(mut c: Cycle, a: App, now: u64, previous: Vec<Attempt>) needs { std.sys.Fs } {
+    let path = "${c.dir}/learning-${a.name}.json"
+    let raw = web_file(path, "[]") ?? { c.status.results.note = "Cannot read learning"; return }
+    let old = std.json.decode<Vec<Evidence>>(raw) ?? { c.status.results.note = "Invalid learning"; return }
+    let input = c.obs.rows.clone()
+    if previous.len() > input.len() {
+        for i in 0..previous.len() {
+            if previous.len() - i > 4096 || !recent(previous[i].at, now, 2592000) { input.push(previous[i].clone()) }
+        }
+    }
+    let updated = compact_learning(old, input, now)
+    if updated != old {
+        if (try replace_file(path, std.json.encode(updated))) is .Err(_) { c.status.results.note = "Cannot save learning"; return }
+    }
+    if a.adaptive { learn(mut c.obs, updated) }
+}

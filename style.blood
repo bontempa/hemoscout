@@ -33,7 +33,8 @@ h1,h2,h3,b,strong{color:var(--fg);margin:0;font-weight:620}
 h1,h2,h3{text-wrap:balance}h1{font-size:clamp(22px,2vw,29px);letter-spacing:-.85px;line-height:1.25}h2{font-size:17px;letter-spacing:-.35px}h3{font-size:14px}
 .lead,.row{justify-content:space-between}.lead{margin-bottom:22px;align-items:end}.lead h1{margin-bottom:5px}
 #asof{font-size:12px;white-space:nowrap}
-#cards,#limits,.bottom{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));gap:var(--gap)}
+#insights{margin-top:var(--gap)}#insights h3{margin-top:16px}#insights p{margin:6px 0}#insights .rank{padding:7px 0;border-top:1px solid var(--line)}#insights .rank b{display:block}#insights .rate{color:var(--good)}
+#insights,#cards,#limits,.bottom{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,370px),1fr));gap:var(--gap)}
 article,form{border:1px solid var(--line);background:var(--surface);padding:20px;border-radius:16px}
 #cards article{display:flex;flex-direction:column}
 .identity h2{font-size:18px;letter-spacing:-.5px;margin-top:3px;text-wrap:wrap}

@@ -1,0 +1,104 @@
+namespace hemoscout
+
+test "verified successes prioritize only their pass and series with enough evidence" {
+    let obs = Observations {}
+    let win = Attempt { at: 10, item: 1, series: 4, kind: "missing", imported: true, audio: Audio { tracks: ["eng 2ch"] } }
+    obs.rows.push(win.clone())
+    let evidence = compact_learning([], obs.rows, 50)
+    learn(mut obs, evidence)
+    assert obs.good.len() == 0
+    win.item = 2
+    obs.rows.push(win)
+    let updated = compact_learning(evidence, obs.rows, 50)
+    learn(mut obs, updated)
+    let items: Vec<Candidate> = [Candidate { id: 3, series: 8 }, Candidate { id: 4, series: 4 }]
+    assert prioritized(obs, "missing", items)[0].id == 4
+    assert prioritized(obs, "upgrade", items)[0].id == 3
+    let loss = Attempt { at: 20, item: 4, series: 4, kind: "missing", failed: true }
+    let bad = Observations { rows: [loss.clone(), loss.clone()] }
+    bad.rows[1].at = 21
+    let losses = compact_learning([], bad.rows, 50)
+    learn(mut bad, losses)
+    assert bad.hold.contains("missing:4")
+    bad.rows.push(Attempt { at: 30, item: 4, kind: "missing", imported: true })
+    let recovered = Observations { rows: bad.rows.clone() }
+    let cleared = compact_learning(losses, recovered.rows, 50)
+    learn(mut recovered, cleared)
+    assert recovered.hold.len() == 0
+}
+
+test "uncertain grabs and unrelated imports cannot verify a file" {
+    let event = std.json.Value.parse("""
+        [{"eventType":"downloadFolderImported","movieId":4,"date":"1970-01-01T00:01:13Z","downloadId":"two","data":{"importedPath":"/new"}},
+        {"eventType":"downloadFolderImported","movieId":4,"date":"1970-01-01T00:01:12Z","downloadId":"one","data":{"importedPath":"/old"}},
+        {"eventType":"grabbed","movieId":4,"date":"1970-01-01T00:01:11Z","downloadId":"one"}]
+        """)?
+    let r = Attempt { at: 70, item: 4, kind: "missing" }
+    let rows: Vec<Attempt> = [r.clone(), r.clone()]
+    assert match_history(mut rows, event, false, 80).len() == 0
+    assert rows[0].grab == 0 && rows[1].grab == 0
+    let single: Vec<Attempt> = [r]
+    assert match_history(mut single, event, false, 80).len() == 0
+    assert single[0].imported && single[0].audio.tracks.is_empty()
+}
+
+test "extension never shortens cooldown, touches hot releases or ignores zero days" {
+    let a = App { name: "r", kind: "radarr", hot_window_hours: 72, grace_hours: 0 }
+    let b = Budget { pass: Pass { cooldown_days: 1 }, kind: "missing", hour: 0 }
+    let item = Candidate { id: 1, date: "1970-01-02" }
+    assert extension(a, b, item, 86400, 172800) == 0
+    item.date = ""
+    assert extension(a, b, item, 86400, 172800) == 194400
+    assert extension(a, b, item, 86400, 194400) == 0
+    b.pass.cooldown_days = 0
+    assert extension(a, b, item, 86400, 86401) == 0
+}
+
+test "stream tags and explicit layouts only, not titles or channel counts" {
+    let sample = audio_tracks("""
+        {"streams":[{"codec_type":"video"},{"codec_type":"audio","channels":6,"tags":{"title":"French 5.1"}}]}
+        """)
+    assert sample.tracks[0] == "und 6ch" && sample.surround == "unknown"
+    assert audio_tracks("bad").tracks.is_empty()
+    let stereo = audio_tracks("""
+        {"streams":[{"codec_type":"video"},{"codec_type":"audio","channels":2,"tags":{"language":"FRA"}}]}
+        """)
+    assert stereo.tracks[0] == "fra 2ch" && stereo.surround == "no"
+}
+
+test "releaseSource takes precedence over legacy source, command grabs are user invoked" {
+    let events = std.json.Value.parse("""
+        [{"movieId":1,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"a","data":{"releaseSource":"RssSync","grabbedFrom":"Search"}},
+         {"movieId":2,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"b","data":{"releaseSource":"Manual"}},
+         {"movieId":3,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"c","data":{"releaseSource":"InteractiveSearch"}},
+         {"movieId":4,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"d","data":{"releaseSource":"UserInvokedSearch","grabbedFrom":"Manual","indexer":"A"}},
+         {"movieId":5,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"e","data":{"grabbedFrom":"RSS"}},
+         {"movieId":6,"date":"1970-01-01T00:01:11Z","eventType":"grabbed","downloadId":"f","data":{"grabbedFrom":"UserInvokedSearch"}}]
+        """)?
+    let rows: Vec<Attempt> = []
+    for id in 1..7 { rows.push(Attempt { item: id, kind: "missing", at: 70 }) }
+    let _ = match_history(mut rows, events, false, 80)
+    assert rows[0].grab == 0 && rows[1].grab == 0 && rows[2].grab == 0 && rows[4].grab == 0
+    assert rows[3].grab == 71 && rows[3].source == "A" && rows[5].grab == 71
+}
+
+test "learning survives two long cooldowns but expires, replay cannot multiply failures" {
+    let snapshot: Vec<Attempt> = [Attempt { item: 1, at: 1, kind: "upgrade", failed: true }]
+    let once = compact_learning([], snapshot, 1)
+    assert compact_learning(once, snapshot, 2).len() == 1
+    snapshot[0].at = 90 * 86400 + 1
+    let twice = compact_learning(once, snapshot, 91 * 86400)
+    let retained = compact_learning(twice, [], 181 * 86400)
+    let obs = Observations {}
+    learn(mut obs, retained)
+    assert obs.hold.contains("upgrade:1")
+    assert compact_learning(retained, [], 491 * 86400).is_empty()
+}
+
+test "eligibility accounts for all rolling reservations" {
+    let book = Ledger {}
+    let a = App { name: "r", kind: "radarr", live: true }
+    for i in 1..4 { remember(mut book, Search { at: i, app: "r", kind: "missing", item: 1 }, 10) }
+    assert cap_unlock(book, a, "missing", 2, 10) == 3602
+    assert cap_unlock(book, a, "cutoff", 2, 10) == 10
+}

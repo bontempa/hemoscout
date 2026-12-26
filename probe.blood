@@ -1,0 +1,77 @@
+/// No media paths, codec titles or raw probe text leave the worker.
+namespace hemoscout
+
+@derive(std.Json, std.Eq)
+pub struct Audio {
+    pub tracks: Vec<str> = []
+    pub surround: str = "unknown"
+}
+
+priv fn language_tag(raw: str) -> str {
+    let tag = std.text.lower(raw)
+    if tag.len() != 2 && tag.len() != 3 { return "und" }
+    for b in std.bytes.of_str(tag) { if b < 'a' || b > 'z' { return "und" } }
+    tag
+}
+
+priv fn audio_tracks(raw: str) -> Audio {
+    let root = std.json.Value.parse(raw) ?? return Audio {}
+    let streams = tidy_field(root, "streams")
+    let result = Audio { surround: "no" }
+    let video = false
+    if streams.len() > 128 { return Audio {} }
+    for i in 0..streams.len() {
+        let s = tidy_at(streams, i)
+        if tidy_str(s, "codec_type") == "video" && tidy_num(tidy_field(s, "disposition"), "attached_pic") == 0 { video = true }
+        if tidy_str(s, "codec_type") != "audio" { continue }
+        let lang = language_tag(tidy_str(tidy_field(s, "tags"), "language"))
+        let n = tidy_num(s, "channels")
+        let layout = tidy_str(s, "channel_layout")
+        let label = if n == 0 { "?" } else { "${n}ch" }
+        if (n == 6 && (layout == "5.1" || layout == "5.1(side)")) || (n == 8 && (layout == "7.1" || layout == "7.1(wide)" || layout == "7.1(wide-side)")) {
+            label = layout.clone()
+            result.surround = "yes"
+        } else if (n == 0 || n >= 6) && result.surround != "yes" { result.surround = "unknown" }
+        result.tracks.push("$lang $label")
+    }
+    if !video || result.tracks.is_empty() { return Audio {} }
+    result
+}
+
+/// Pin a regular file by descriptor. Check the kernel's resolved name, not just
+/// the peer-provided prefix. Restrict demuxers to local media, not playlists.
+priv fn probe(a: App, path: str) -> Audio needs { std.sys.Fs, std.sys.Process } {
+    let root = a.library_root.clone()
+    let prefix = if a.arr_root.is_empty() { root.clone() } else { a.arr_root.clone() }
+    if root.is_empty() || !path.starts_with("$prefix/") || path.contains("/../") || path.len() > 4096 { return Audio {} }
+    let file = root.clone()
+    file.push(path[prefix.len()..].clone())
+    let low = std.text.lower(file)
+    if !low.ends_with(".mkv") && !low.ends_with(".mp4") && !low.ends_with(".m4v") && !low.ends_with(".avi") { return Audio {} }
+    // A writable library is not a trust boundary. Reject special files before
+    // opening, and recheck the actual descriptor in case the name raced us.
+    let directory = std.sys.Fs.stat(root) ?? return Audio {}
+    let before = std.sys.Fs.stat(file) ?? return Audio {}
+    if directory.kind != .Dir || before.kind != .File || before.len == 0 || before.nlink != 1 { return Audio {} }
+    if (std.sys.Fs.resolve(file) ?? return Audio {}) != file { return Audio {} }
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) ?? return Audio {}
+    defer std.sys.Fs.close_quiet(move fd)
+    let pin = "/proc/${std.sys.Process.pid()}/fd/${fd.borrow().raw_fd()}"
+    let actual = std.sys.Fs.read_link(pin) ?? return Audio {}
+    let info = std.sys.Fs.stat_fd(fd) ?? return Audio {}
+    if actual != file || info != before || info.kind != .File || info.nlink != 1 { return Audio {} }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", "matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi", "-show_entries", "stream=codec_type,channels,channel_layout:stream_tags=language:stream_disposition=attached_pic", "-of", "json", "-i", pin.clone()]
+    cmd.timeout_ns = 5000000000
+    // Never inherit FFREPORT or any other variable enabling file output.
+    cmd.env = .Some(["LC_ALL=C"])
+    let out = std.sys.Process.run_status(cmd) ?? return Audio {}
+    if out.timed_out || out.status != std.sys.Exit.Code(0) { return Audio {} }
+    if !out.stderr.is_empty() || out.stdout.len() > 131072 { return Audio {} }
+    let after = std.sys.Fs.stat_fd(fd) ?? return Audio {}
+    if after != info || (std.sys.Fs.read_link(pin) ?? return Audio {}) != file { return Audio {} }
+    if (std.sys.Fs.resolve(file) ?? return Audio {}) != file { return Audio {} }
+    if (std.sys.Fs.stat(root) ?? return Audio {}) != directory { return Audio {} }
+    if (std.sys.Fs.stat(file) ?? return Audio {}) != info { return Audio {} }
+    audio_tracks(out.stdout)
+}

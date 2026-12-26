@@ -23,6 +23,7 @@ priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) ->
             let v = f.value
             match f.key_str()? {
                 "id" => { c.id = v.as_u64()? }
+                "seriesId" => { if mode == "tv" { c.series = v.as_u64() ?? 0 } }
                 "title" => { c.label = v.as_str()? }
                 "seasonNumber" => { season = v.as_u64()? }
                 "episodeNumber" => { number = v.as_u64()? }
@@ -57,7 +58,7 @@ priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) ->
         if mode == "episodes" && !c.cutoff_checked { continue }
         if !monitored || c.id == 0 { continue }
         if (mode == "episodes" || mode == "movies") && (!file || cutoff) { continue }
-        if mode == "episodes" { c.tags = series.tags.clone() }
+        if mode == "episodes" { c.series = series.id; c.tags = series.tags.clone() }
         if !title.is_empty() { c.label = "$title S${season}E$number ${c.label}" }
         items.push(c)
     }

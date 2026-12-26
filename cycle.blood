@@ -7,6 +7,7 @@ struct Cycle {
     id: str
     status: AppStatus
     dry: bool
+    obs: Observations = Observations {}
     book: Ledger = Ledger {}
     rule: TagRule = TagRule {}
     queue_loaded: bool = false
@@ -31,10 +32,11 @@ priv fn app_get(a: App, key: str, path: str) -> str needs { std.sys.Net, std.sys
     call_app(a, key, "GET", path, "", 30)?
 }
 
-priv fn load_queue(a: App, key: str, mut ids: Set<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+priv fn load_queue(a: App, key: str, mut ids: Set<u64>, mut obs: Observations) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
     let page: u64 = 1
     while page <= 10000 {
         let text = app_get(a, key, "/queue?page=$page&pageSize=100")?
+        observed_queue(mut obs, text, a.kind == "sonarr")
         let total = queue_ids(text, a.kind == "sonarr", mut ids) ?? fail Problem { message: "invalid queue" }
         if page * 100 >= total { return }
         page += 1
@@ -75,12 +77,17 @@ priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) nee
         return
     }
     let body = command_body(a.kind == "sonarr", item.id)
+    if c.obs.writable {
+        c.obs.rows.push(Attempt { at: s.at, item: item.id, series: item.series, kind: kind.clone() })
+        c.obs.changed = true
+    }
     match try call_app(a, key, "POST", "/command", body, 30) {
         .Ok(_) => {
             c.consecutive = 0
             cycle_event(c, kind, "searched", item, "")?
         }
         .Err(e) => {
+            if c.obs.writable { let i = c.obs.rows.len() - 1; c.obs.rows[i].rejected = true }
             c.failed += 1
             c.consecutive += 1
             cycle_event(c, kind, "error", item, e.message)?
@@ -94,22 +101,51 @@ struct Budget {
     kind: str
     hour: u64
     sent: u64 = 0
+    seen: Set<u64> = Set.new()
+    cooldown: u64 = 0
+    eligible: u64 = 0
+    ready: u64 = 0
+    deferred: u64 = 0
 }
 
 priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
-    for item in items {
+    let order = if a.random && c.obs.good.len() > 0 { prioritized(c.obs, budget.kind, items) } else { items.clone() }
+    for item in order {
+        if budget.seen.contains(item.id) { continue }
+        budget.seen.insert(item.id)
         if budget.kind == "upgrade" && c.unmet.contains(item.id) { continue }
         if c.sent.contains(item.id) { continue }
         let last = latest_search(c.book, a, budget.kind, item.id)
         let why = decide(a, c.rule, item, budget.kind, budget.pass, now_seconds(), last, budget.hour, budget.sent)
-        if !why.reason.is_empty() { record_skip(mut c, item, budget.kind, why); continue }
+        if !why.reason.is_empty() {
+            if why.reason == "cooldown" { budget.cooldown += 1 }
+            if why.reason == "hourly cap" || why.reason == "batch" { budget.ready += 1 }
+            if (why.reason == "cooldown" || why.reason == "grace") && (budget.eligible == 0 || why.until < budget.eligible) { budget.eligible = why.until }
+            record_skip(mut c, item, budget.kind, why)
+            continue
+        }
         if !c.queue_loaded {
             c.queue_loaded = true
-            if (try load_queue(a, key, mut c.queued)) is .Err(_) {
+            if (try load_queue(a, key, mut c.queued, mut c.obs)) is .Err(_) {
                 cycle_event(c, "cycle", "info", Candidate { id: 0 }, "download queue unreadable")?
             }
         }
         if c.queued.contains(item.id) { record_skip(mut c, item, budget.kind, Decision { reason: "in queue" }); continue }
+        if c.obs.hold.contains("${budget.kind}:${item.id}") {
+            let until = extension(a, budget, item, last ?? 0, now_seconds())
+            if until > 0 {
+                budget.deferred += 1
+                budget.cooldown += 1
+                if budget.eligible == 0 || until < budget.eligible { budget.eligible = until }
+                c.status.results.saved += 1
+                // Do not refill this slot or fetch an extra page because of a deferral.
+                budget.sent += 1
+                budget.hour += 1
+                c.sent.insert(item.id)
+                record_skip(mut c, item, budget.kind, Decision { reason: "cooldown", until })
+                continue
+            }
+        }
         dispatch(mut c, a, key, item, budget.kind)?
         budget.hour += 1
         budget.sent += 1
@@ -177,6 +213,7 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll,
     let start = now_seconds()
     let status = AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live, paused }
     let c = Cycle { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, id: "${a.name}-${std.time.wall_ns()}", dry: o.dry, status }
+    c.status.results = Results { note: "Outcomes not evaluated this run", enabled: a.outcomes, adaptive: a.adaptive, probing: !a.library_root.is_empty() }
     let rng = std.rand.seeded(std.rand.below(4294967296) ?? start)
     try {
         c.book = read_ledger(c.dir, start)?
@@ -187,12 +224,13 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.sys.Net, std.sys.Poll,
         Problem { message, .. } => { c.status.error = message }
         std.sys.IoError { kind, .. } => { c.status.error = kind.message() }
     }
+    finish_observations(mut c, a)
     let now = now_seconds()
     c.status.checked = now
     for s in c.book.latest.values_view() { count_search(mut c.status, s, now) }
     for s in c.book.repeats { count_search(mut c.status, s, now) }
     let verb = if c.dry || !a.live { "would search" } else { "searched" }
-    let summary = "${c.sent.len() - c.failed} $verb, ${c.status.waiting} waiting, ${c.status.ready} ready, ${c.status.unreleased} unreleased"
+    let summary = "${c.sent.len() - c.failed - c.status.results.saved} $verb, ${c.status.waiting} waiting, ${c.status.ready} ready, ${c.status.unreleased} unreleased"
     let action = if !c.status.ok { "error" } else if !c.skipped.is_empty() { "skipped" } else { "done" }
     let reason = if !c.status.ok { "${c.status.error}: $summary" } else if !c.skipped.is_empty() { c.skipped.clone() } else { summary }
     replace_file("${c.dir}/status-${a.name}.json", std.json.encode(c.status))?
@@ -238,6 +276,7 @@ priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng:
         consider(mut c, a, key, mut budget, items)?
         if exhausted(budget) { break }
     }
+    coverage(mut c, a, budget, first.total, 0)
 }
 
 priv fn note_cutoff(mut c: Cycle, items: Vec<Candidate>, page: u64) {
@@ -278,17 +317,18 @@ priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) need
         check_movies(mut c, a, key, movies)?
         if a.random { rng.shuffle(mut movies) }
         consider(mut c, a, key, mut budget, movies)?
+        coverage(mut c, a, budget, movies.len(), 0)
         return
     }
     let shows = fetch_items(a, key, "/series", "series", empty)?.items
-    if shows.is_empty() { return }
+    if shows.is_empty() { coverage(mut c, a, budget, 0, 0); return }
     let file = "${c.dir}/rotation-${a.name}.json"
     let raw = std.sys.Fs.read_text(file) ?? "0"
-    let pos = (std.json.decode<u64>(raw) ?? 0) % shows.len()
+    let plan = rotation(raw, shows, a, c.rule, c.obs.good)
     let scanned: u64 = 0
-    while scanned < a.series_window && scanned < shows.len() {
-        let show = shows[pos].clone()
-        pos = (pos + 1) % shows.len()
+    while plan.used < plan.width {
+        let index = next_index(mut plan, shows.len())
+        let show = shows[index].clone()
         scanned += 1
         if !tags_allow(c.rule, show.tags) { continue }
         let path = "/episode?seriesId=${show.id}&includeEpisodeFile=true"
@@ -297,7 +337,11 @@ priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) need
         consider(mut c, a, key, mut budget, episodes)?
         if exhausted(budget) { break }
     }
-    if !c.dry { replace_file(file, "$pos")? }
+    coverage(mut c, a, budget, shows.len(), scanned)
+    if !c.dry {
+        let pos = (plan.start + plan.used) % shows.len()
+        replace_file(file, if plan.used <= plan.lead { std.json.encode(plan) } else { "$pos" })?
+    }
 }
 
 priv fn queue_size(a: App, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
@@ -326,6 +370,7 @@ priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rn
         c.rule = tag_rules(app_get(a, key, "/tag")?, a, mut unknown) ?? fail Problem { message: "invalid tags" }
         if !unknown.is_empty() { cycle_event(c, "cycle", "info", Candidate { id: 0 }, "unknown tags: ${std.json.encode(unknown)}")? }
     }
+    observe(mut c, a, key)
     wanted_pass(mut c, a, key, a.missing, "missing", mut rng)?
     wanted_pass(mut c, a, key, a.cutoff, "cutoff", mut rng)?
     upgrade_pass(mut c, a, key, mut rng)?

@@ -25,6 +25,10 @@ pub struct App {
     pub hot_window_hours: u64 = 0
     pub hot_every_hours: u64 = 2
     pub queue_limit: u64 = 0
+    pub outcomes: bool = true
+    pub adaptive: bool = false
+    pub library_root: str = ""
+    pub arr_root: str = ""
     pub random: bool = true
     pub series_window: u64 = 5
     pub hours: str = ""
@@ -100,6 +104,8 @@ pub struct AppStatus {
     pub searched_week: u64 = 0
     pub next: u64 = 0
     pub paused: bool = false
+    pub coverage: Vec<Coverage> = []
+    pub results: Results = Results {}
 }
 
 pub struct Usage { pub message: str }

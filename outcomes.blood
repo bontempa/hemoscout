@@ -1,0 +1,237 @@
+/// Separate from the reservation ledger: observations can never grant a slot.
+namespace hemoscout
+
+@derive(std.Json, std.Eq)
+struct Attempt {
+    at: u64
+    item: u64
+    series: u64 = 0
+    kind: str
+    rejected: bool = false
+    grab: u64 = 0
+    source: str = ""
+    download: str = ""
+    release: str = ""
+    complete: bool = false
+    failed: bool = false
+    imported: bool = false
+    probes: u64 = 0
+    audio: Audio = Audio {}
+}
+
+@derive(std.Json)
+pub struct Yield {
+    pub name: str
+    pub searches: u64 = 0
+    pub errors: u64 = 0
+    pub grabs: u64 = 0
+    pub downloads: u64 = 0
+    pub imports: u64 = 0
+    pub verified: u64 = 0
+    pub failures: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Results {
+    pub enabled: bool = false
+    pub adaptive: bool = false
+    pub probing: bool = false
+    pub note: str = ""
+    pub types: Vec<Yield> = []
+    pub indexers: Vec<Yield> = []
+    pub repeats: u64 = 0
+    pub saved: u64 = 0
+    pub samples: Vec<Audio> = []
+}
+
+struct Observations {
+    rows: Vec<Attempt> = []
+    good: Set<str> = Set.new()
+    hold: Set<str> = Set.new()
+    writable: bool = false
+    changed: bool = false
+}
+
+priv fn digest(text: str) -> str {
+    if text.is_empty() { return "" }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn source_name(raw: str) -> str {
+    let name = raw.trim().clone()
+    if name.len() > 64 || name.is_empty() { return "unknown" }
+    for b in std.bytes.of_str(name) {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != ' ' && b != '-' && b != '_' && b != '.' && b != '(' && b != ')' { return "unknown" }
+    }
+    name
+}
+
+priv fn tally(mut groups: Vec<Yield>, name: str, row: Attempt, by_type: bool) {
+    let i: u64 = 0
+    while i < groups.len() && groups[i].name != name { i += 1 }
+    if i == groups.len() {
+        if i >= 128 { return }
+        groups.push(Yield { name: name.clone() })
+    }
+    if by_type { groups[i].searches += 1 }
+    if row.rejected { groups[i].errors += 1 }
+    if row.grab > 0 { groups[i].grabs += 1 }
+    if row.complete { groups[i].downloads += 1 }
+    if row.imported { groups[i].imports += 1 }
+    if !row.audio.tracks.is_empty() { groups[i].verified += 1 }
+    if row.failed { groups[i].failures += 1 }
+}
+
+priv fn summarize(mut result: Results, rows: Vec<Attempt>) {
+    let sources = Map.new<str, str>()
+    let repeated = Set.new<str>()
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        let r = rows[i].clone()
+        tally(mut result.types, r.kind, r, true)
+        if r.grab == 0 { continue }
+        tally(mut result.indexers, r.source, r, false)
+        if !r.audio.tracks.is_empty() && result.samples.len() < 12 { result.samples.push(r.audio.clone()) }
+        if !r.failed || r.release.is_empty() || r.source == "unknown" { continue }
+        let name = std.text.lower(r.source)
+        if sources.get_view(r.release) is .Some(prev) {
+            if prev != name { repeated.insert(r.release.clone()) }
+        }
+        sources.insert(r.release.clone(), name)
+    }
+    result.repeats = repeated.len()
+}
+
+/// Only a unique nearby search may own the grab. An import or a failure
+/// must match BOTH the target and download, even for a multi-episode pack.
+priv fn match_history(mut rows: Vec<Attempt>, history: std.json.Value, tv: bool, now: u64) -> Map<u64, str> {
+    let paths = Map.new<u64, str>()
+    let field = if tv { "episodeId" } else { "movieId" }
+    let taken = Set.new<str>()
+    let latest = Map.new<u64, str>()
+    for r in rows { if r.grab > 0 { taken.insert("${r.item}:${r.download}") } }
+    for phase in 0..2 {
+        let j = std.num.min(history.len(), 250)
+        while j > 0 {
+            j -= 1
+            let e = tidy_at(history, j)
+            let event = tidy_str(e, "eventType")
+            if phase == 1 && event == "grabbed" { continue }
+            let item = tidy_num(e, field)
+            let stamp = release_time(tidy_str(e, "date"))
+            let id = digest(tidy_str(e, "downloadId"))
+            if stamp == 0 || stamp > now || item == 0 { continue }
+            if phase == 0 && event == "downloadFolderImported" { latest.insert(item, id.clone()) }
+            if id.is_empty() || (phase == 0 && event != "grabbed") { continue }
+            let data = tidy_field(e, "data")
+            if phase == 0 {
+                let pair = "$item:$id"
+                if taken.contains(pair) { continue }
+                // UserInvokedSearch is also used for command API searches;
+                // it is not a manual selection from interactive results.
+                let reason = std.text.lower(tidy_str(data, "releaseSource").trim().clone())
+                if reason.is_empty() { reason = std.text.lower(tidy_str(data, "grabbedFrom")) }
+                if reason.contains("rss") || reason.contains("manual") || reason.contains("interactive") { continue }
+                let found = rows.len()
+                for i in 0..rows.len() {
+                    if rows[i].item != item || rows[i].rejected || rows[i].at > stamp || stamp - rows[i].at > 900 { continue }
+                    if found != rows.len() { found = rows.len(); break }
+                    found = i
+                }
+                if found == rows.len() || rows[found].grab != 0 { continue }
+                taken.insert(pair)
+                rows[found].grab = stamp
+                rows[found].download = id.clone()
+                rows[found].source = source_name(tidy_str(data, "indexer"))
+                rows[found].release = digest(std.text.lower(tidy_str(e, "sourceTitle").trim().clone()))
+            } else {
+                for i in 0..rows.len() {
+                    if rows[i].item != item || rows[i].download != id || rows[i].grab > stamp { continue }
+                    if event == "downloadFailed" && !rows[i].imported { rows[i].failed = true }
+                    if event == "downloadFolderImported" {
+                        rows[i].failed = false
+                        rows[i].complete = true
+                        rows[i].imported = true
+                        if (latest.get_cloned(item) ?? "") == id { paths.insert(i, tidy_str(data, "importedPath")) }
+                    }
+                    break
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn observed_queue(mut obs: Observations, raw: str, tv: bool) {
+    if !obs.writable || obs.rows.is_empty() { return }
+    let root = std.json.Value.parse(raw) ?? return
+    let queue = tidy_field(root, "records")
+    for j in 0..queue.len() {
+        let row = tidy_at(queue, j)
+        if std.text.lower(tidy_str(row, "status")) != "completed" { continue }
+        let id = digest(tidy_str(row, "downloadId"))
+        let item = tidy_num(row, if tv { "episodeId" } else { "movieId" })
+        if id.is_empty() { continue }
+        for i in 0..obs.rows.len() {
+            if obs.rows[i].item == item && obs.rows[i].download == id && !obs.rows[i].complete {
+                obs.rows[i].complete = true
+                obs.changed = true
+            }
+        }
+    }
+}
+
+priv fn observe(mut c: Cycle, a: App, key: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    if !a.outcomes { return }
+    c.status.results.note = ""
+    let raw = web_file("${c.dir}/outcomes-${a.name}.json", "[]") ?? { c.status.results.note = "Cannot read outcomes"; return }
+    let rows = std.json.decode<Vec<Attempt>>(raw) ?? { c.status.results.note = "Invalid outcomes"; return }
+    let now = now_seconds()
+    let pending = false
+    for i in 0..rows.len() {
+        if rows.len() - i > 4096 || rows[i].at > now || !recent(rows[i].at, now, 2592000) { continue }
+        let r = rows[i].clone()
+        if !r.rejected && !r.failed && (r.grab > 0 || recent(r.at, now, 86400)) && (!r.imported || (!a.library_root.is_empty() && r.probes < 2 && r.audio.tracks.is_empty())) { pending = true }
+        c.obs.rows.push(r)
+    }
+    c.obs.writable = a.live && !c.dry
+    c.obs.changed = rows.len() != c.obs.rows.len()
+    if !c.obs.writable { return }
+    if pending {
+        let reply = call_app(a, key, "GET", "/history?page=1&pageSize=250&sortKey=date&sortDirection=descending", "", 5) ?? ""
+        let root = std.json.Value.parse(reply) ?? std.json.Value.Null
+        let history = tidy_field(root, "records")
+        if !(history is .List(_)) { c.status.results.note = "History unavailable"; return }
+        if tidy_num(root, "totalRecords") > history.len() { c.status.results.note = "Latest 250 history events only" }
+        let paths = match_history(mut c.obs.rows, history, a.kind == "sonarr", now)
+        c.obs.changed = c.obs.changed || rows != c.obs.rows
+        if !a.library_root.is_empty() {
+            let probes: u64 = 0
+            for i in 0..c.obs.rows.len() {
+                if probes >= 2 { break }
+                let path = paths.get_cloned(i) ?? continue
+                if path.is_empty() || !c.obs.rows[i].audio.tracks.is_empty() || c.obs.rows[i].probes >= 2 { continue }
+                c.obs.rows[i].audio = probe(a, path)
+                c.obs.changed = true
+                c.obs.rows[i].probes += 1
+                probes += 1
+            }
+        }
+    }
+    // Include retiring rows in the merge on upgrades or after a long pause.
+    // Current rows win identical timestamps, including corrected imports.
+    refresh_learning(mut c, a, now, rows)
+}
+
+priv fn finish_observations(mut c: Cycle, a: App) needs { std.sys.Fs } {
+    let rows: Vec<Attempt> = []
+    for i in 0..c.obs.rows.len() {
+        if c.obs.rows.len() - i <= 4096 { rows.push(c.obs.rows[i].clone()) }
+    }
+    if c.obs.writable && c.obs.changed {
+        if (try replace_file("${c.dir}/outcomes-${a.name}.json", std.json.encode(rows))) is .Err(_) { c.status.results.note = "Cannot save outcomes" }
+    }
+    summarize(mut c.status.results, rows)
+}

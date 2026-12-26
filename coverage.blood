@@ -1,0 +1,85 @@
+namespace hemoscout
+
+@derive(std.Json)
+pub struct Coverage {
+    pub kind: str
+    pub unit: str = "items"
+    pub total: u64
+    pub inspected: u64 = 0
+    pub unevaluated: u64 = 0
+    pub cooldown: u64 = 0
+    pub deferred: u64 = 0
+    pub eligible: u64 = 0
+    pub estimate: u64 = 0
+}
+
+/// Forecast the first free slot from real reservations, including damaged
+/// records and repeat searches. A forecast is never used to authorize a POST.
+priv fn cap_unlock(book: Ledger, a: App, kind: str, cap: u64, now: u64) -> u64 {
+    let stamps: Vec<u64> = []
+    for at in book.damaged { if recent(at, now, 3600) { stamps.push(at) } }
+    for s in book.latest.values_view() {
+        if s.app == a.name && s.kind == kind && (s.live || !a.live) && recent(s.at, now, 3600) { stamps.push(s.at) }
+    }
+    for s in book.repeats {
+        if s.app == a.name && s.kind == kind && (s.live || !a.live) && recent(s.at, now, 3600) { stamps.push(s.at) }
+    }
+    if cap == 0 || stamps.len() < cap { return now }
+    stamps.sort()
+    let at = stamps[stamps.len()-cap]
+    if at > std.u64.MAX - 3600 { 0 } else { at + 3600 }
+}
+
+/// The estimate is a capacity floor for one sweep, not an import prediction.
+priv fn coverage(mut c: Cycle, a: App, b: Budget, total: u64, shows: u64) needs { std.sys.Clock } {
+    let tv = a.kind == "sonarr" && b.kind == "upgrade"
+    let count = if tv { shows } else { b.seen.len() }
+    let progress = Coverage { kind: b.kind.clone(), total, inspected: count, unit: if tv { "series" } else { "items" }, cooldown: b.cooldown, deferred: b.deferred, eligible: b.eligible }
+    if count < total { progress.unevaluated = total - count }
+    if !tv && b.ready > 0 && !c.status.paused && a.hours.is_empty() {
+        let at = now_seconds()
+        let next = at + a.every_minutes * 60
+        if b.pass.cap > 0 && b.hour >= b.pass.cap {
+            let unlock = cap_unlock(c.book, a, b.kind, b.pass.cap, at)
+            if unlock > next { next = unlock }
+        }
+        if progress.eligible == 0 || next < progress.eligible { progress.eligible = next }
+    }
+    if total <= 100000000 && !c.status.paused && a.hours.is_empty() {
+        let remaining = if tv { progress.unevaluated } else { progress.unevaluated + b.ready }
+        let batch = if tv { a.series_window } else { b.pass.batch }
+        let cycles = (remaining + batch - 1) / batch
+        let seconds = cycles * a.every_minutes * 60
+        if !tv && b.pass.cap > 0 && remaining > 0 { seconds = std.num.max(seconds, (remaining - 1) / b.pass.cap * 3600) }
+        if seconds > 0 { progress.estimate = seconds }
+    }
+    c.status.coverage.push(progress)
+}
+
+priv fn prioritized(obs: Observations, kind: str, items: Vec<Candidate>) -> Vec<Candidate> {
+    let first: Vec<Candidate> = []
+    let rest: Vec<Candidate> = []
+    for item in items {
+        let group = if item.series > 0 { "$kind:show:${item.series}" } else { "$kind:${item.id}" }
+        if obs.good.contains(group) && !obs.hold.contains("$kind:${item.id}") { first.push(item.clone()) }
+        else { rest.push(item.clone()) }
+    }
+    for item in rest { first.push(item.clone()) }
+    first
+}
+
+/// Only extend a normal, nonzero, already elapsed cooldown. Do not displace
+/// hot-window searches or revive a reservation from before release/grace.
+priv fn extension(a: App, b: Budget, item: Candidate, at: u64, now: u64) -> u64 {
+    if at == 0 || at > now || b.pass.cooldown_days == 0 { return 0 }
+    if b.kind == "missing" {
+        let date = release_time(item.date)
+        if date > 0 {
+            let ready = date + a.grace_hours * 3600
+            if at < ready || now < ready + a.hot_window_hours * 3600 { return 0 }
+        }
+    }
+    let period = b.pass.cooldown_days * 86400
+    let end = at + period + std.num.min(period / 4, 86400)
+    if now < end { end } else { 0 }
+}

@@ -89,6 +89,12 @@ priv fn app_setting(mut a: App, k: str, v: str, n: u64) fails { Usage } {
     else if k == "hot_every_hours" { a.hot_every_hours = whole(v, n, 1, 8760)? }
     else if k == "queue_limit" { a.queue_limit = whole(v, n, 0, 10000)? }
     else if k == "series_window" { a.series_window = whole(v, n, 1, 100)? }
+    else if k == "outcomes" { a.outcomes = yes_no(v, n)? }
+    else if k == "adaptive" { a.adaptive = yes_no(v, n)? }
+    else if k == "library_root" || k == "arr_root" {
+        if !v.starts_with("/") || v.ends_with("/") || v.contains("/../") || v.ends_with("/..") { fail bad_line(n, "expected an absolute library directory without trailing slash") }
+        if k == "library_root" { a.library_root = v.clone() } else { a.arr_root = v.clone() }
+    }
     else if k == "order" {
         if v != "random" && v != "oldest" { fail bad_line(n, "order is random or oldest") }
         a.random = v == "random"
@@ -152,6 +158,8 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
         } else { r.tidy.push(Entry { section: section[5..].trim().clone(), key: k, value: v, line: n }) }
     }
     for a in r.apps {
+        if !a.outcomes && (a.adaptive || !a.library_root.is_empty()) { fail bad_line(a.line, "adaptive and library_root need outcomes") }
+        if !a.arr_root.is_empty() && a.library_root.is_empty() { fail bad_line(a.line, "arr_root needs library_root") }
         if a.kind.is_empty() || a.url.is_empty() || a.key_file.is_empty() { fail bad_line(a.line, "an app needs type, url and key_file") }
     }
     r

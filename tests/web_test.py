@@ -130,6 +130,19 @@ class Web(Case):
         with self.serving(restart=True):
             self.request(OV, 401, auth=False, extra=sessions[1])
 
+    def test_overview_only_exposes_aggregate_outcomes(self):
+        self.r.data["wanted/missing"] = [movie(23)]
+        with self.serving():
+            app = self.get()["apps"][0]
+            self.assertEqual(app["results"]["types"][0]["searches"], 1)
+            self.assertEqual(app["coverage"][0]["inspected"], 1)
+            self.assertNotIn("item", json.dumps(app["results"]))
+            self.assertNotIn("library_root", app)
+            page = self.request("/", auth=False)[1]
+            self.assertIn(b'id="insights"', page)
+            self.assertIn(b'By indexer', page)
+            self.assertNotIn("history", [c[1] for c in self.r.calls])
+
     def test_secure_cookie(self):
         with self.serving(secure=True):
             self.login(True)

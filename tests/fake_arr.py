@@ -112,6 +112,7 @@ class Arr:
         self.data = {
             k: []
             for k in (
+                "history",
                 "wanted/missing",
                 "wanted/cutoff",
                 "movie",
@@ -170,7 +171,7 @@ class Arr:
             return [x for x in rows if str(x["seriesId"]) == q.get("seriesId")]
         if path == "manualimport":
             return [x for x in rows if x.get("downloadId") in (None, q.get("downloadId"))]
-        if path.startswith("wanted/") or path == "queue":
+        if path.startswith("wanted/") or path in ("queue", "history"):
             if q.get("monitored") == "true":
                 rows = [x for x in rows if x.get("monitored", True)]
             if "sortKey" in q:

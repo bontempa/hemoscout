@@ -85,7 +85,45 @@ function card(a,i,data){
   for(const b of [start,pause]){b.setAttribute('aria-disabled',!!data.running);b.setAttribute('aria-label',b.textContent+' · '+a.app)}
   start.onclick=()=>act(a,'run');pause.onclick=()=>act(a,a.paused?'resume':'pause');
 }
+function ranking(box,rows,byType){
+  const base=x=>byType?x.searches:x.grabs;
+  const rate=(n,d)=>d?num(Math.round(100*n/d))+'%':'—';
+  const score=x=>(x.verified||0)/(base(x)||1);
+  add(box,'h3',byType?'By search type · per search':'By indexer · per grab');
+  if(!rows.length)add(box,'p',byType?'No live search attempts recorded.':'No matched grabs yet.');
+  [...rows].sort((a,b)=>score(b)-score(a)||b.imports/base(b)-a.imports/base(a)||base(b)-base(a)||a.name.localeCompare(b.name)).forEach((x,i)=>{
+    const row=add(box,'div',null,'rank'),d=base(x);
+    add(row,'b',`${i+1}. ${x.name} · ${num(d)} ${byType?'searches':'grabs'}`);
+    const stages=byType?[['grabs',x.grabs]]:[];
+    stages.push(['downloads',x.downloads],['imports',x.imports],['failed downloads',x.failures]);
+    if(byType&&x.errors)stages.push(['command errors',x.errors]);
+    add(row,'span',stages.map(([label,n])=>`${num(n)} ${label} (${rate(n,d)})`).join(' · '));
+    add(row,'div',`${num(x.verified)} verified imports · ${rate(x.verified,d)}`,'rate');
+  });
+}
+function insights(f,a){
+  const box=add(f,'article'),r=a.results;
+  add(box,'h2',a.app+' · Backlog');
+  if(!a.coverage?.length)add(box,'p','No pass evaluated on the last run.');
+  for(const x of a.coverage||[]){
+    add(box,'h3',`${x.kind} · ${num(x.inspected)} / ${num(x.total)} ${x.unit} inspected`);
+    add(box,'div',`${num(x.unevaluated)} unevaluated · ${num(x.cooldown)} ${x.unit==='series'?'episodes ':''}on cooldown`);
+    const eta=!a.paused&&x.estimate?when(a.checked+x.estimate):'—';
+    add(box,'div',`Next timed eligibility: ${when(x.eligible)} · Sweep estimate: ${eta}`);
+  }
+  if(a.coverage?.length)add(box,'p','Last run only. Sweep assumes full batches and no revisits, not successful downloads.');
+  if(!r?.enabled)return;
+  add(box,'h3','Outcomes · up to 30 days');
+  if(r.note)add(box,'p',r.note,'problem');
+  add(box,'p',`${num(r.repeats)} releases failed across indexers · ${r.adaptive?'Adaptive':'Fixed'} · ≈${num(r.saved)} search requests saved this run`);
+  add(box,'p','Ranked by verified yield. Grabs are time-matched; unmatched outcomes may still be pending.');
+  ranking(box,r.types,true);ranking(box,r.indexers,false);
+  add(box,'h3','Imported audio · recent samples');
+  if(!r.samples.length)add(box,'p',r.probing?'No confirmed streams yet.':'Probe off · configure library_root to verify streams.');
+  for(const sample of r.samples)add(box,'p',sample.tracks.join(' · ')+' — 5.1 / 7.1: '+sample.surround);
+}
 function summary(d,review){
+  stable($('#insights'),d.apps,f=>d.apps.forEach(a=>insights(f,a)));
   const errors=d.apps.filter(a=>a.error||a.checked&&!a.ok).length+d.tidy.filter(j=>j.checked&&!j.ok||!j.checked&&j.summary&&!j.ok).length;
   const active=d.apps.filter(a=>!a.paused),live=active.filter(a=>a.live).length;
   const pending=active.some(a=>!a.checked);

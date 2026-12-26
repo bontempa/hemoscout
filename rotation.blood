@@ -1,0 +1,43 @@
+namespace hemoscout
+
+/// One promotion per rotation window. A partially consumed window records the
+/// swap so exhausting a batch after the winner cannot strand a displaced show.
+@derive(std.Json, Copy)
+struct Rotation {
+    start: u64
+    used: u64 = 0
+    width: u64 = 0
+    lead: u64 = 0
+    first_id: u64 = 0
+    lead_id: u64 = 0
+}
+
+priv fn rotation(raw: str, shows: Vec<Candidate>, a: App, rule: TagRule, good: Set<str>) -> Rotation {
+    let n = shows.len()
+    let start = (std.json.decode<u64>(raw) ?? 0) % n
+    let width = std.num.min(n, a.series_window)
+    if (try std.json.decode<Rotation>(raw)) is .Ok(prior) {
+        start = prior.start % n
+        if prior.start == start && prior.width == width && prior.used > 0 && prior.used <= prior.lead && prior.lead < width && prior.first_id == shows[start].id && prior.lead_id == shows[(start + prior.lead) % n].id {
+            // Complete a swap already made, even if scoring is now unavailable.
+            return prior
+        }
+    }
+    let plan = Rotation { start, width }
+    if !a.random || good.len() == 0 { return plan }
+    for i in 0..width {
+        let show = shows[(start + i) % n].clone()
+        if !tags_allow(rule, show.tags) || !good.contains("upgrade:show:${show.id}") { continue }
+        plan.lead = i
+        plan.first_id = shows[start].id
+        plan.lead_id = show.id
+        break
+    }
+    plan
+}
+
+priv fn next_index(mut plan: Rotation, n: u64) -> u64 {
+    let offset = if plan.used == 0 { plan.lead } else if plan.used == plan.lead { 0 } else { plan.used }
+    plan.used += 1
+    (plan.start + offset) % n
+}

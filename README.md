@@ -72,6 +72,12 @@ Each `[app NAME]` section needs `type`, `url` and `key_file`. The address starts
 | `order` | `random` | or `oldest` |
 | `hours` | always | for example `22:00-06:00`, local time |
 | `only_tags`, `skip_tags` | none | choose items by tag |
+| `outcomes` | `yes` | match live searches to recent Arr history |
+| `adaptive` | `no` | allow conservative delays and success-based ordering |
+| `library_root` | unset | trusted local media directory for optional read-only `ffprobe` verification |
+| `arr_root` | same as `library_root` | library prefix in Arr import events |
+
+See [Backlog and outcomes](docs/outcomes.md) for what counts as verified, what stays unknown, and how to enable probing. The Overview and `status --json` use saved results, not additional dashboard polls.
 
 ## Housekeeping
 

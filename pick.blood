@@ -3,6 +3,7 @@ namespace hemoscout
 
 struct Candidate {
     id: u64
+    series: u64 = 0
     label: str = ""
     tags: Vec<u64> = []
     date: str = ""
