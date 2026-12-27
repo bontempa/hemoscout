@@ -11,7 +11,7 @@ priv fn page() -> str {
 const SHELL: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0d0f14"><title>hemoscout</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2036%2036%22%3E%3Cpath%20fill%3D%22%23ff5075%22%20d%3D%22M18%201Q5%2014%205%2022a13%2013%200%200%200%2026%200Q31%2014%2018%201%22/%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22white%22%20stroke-width%3D%222%22%20stroke-linecap%3D%22round%22%3E%3Ccircle%20cx%3D%2218%22%20cy%3D%2221%22%20r%3D%227%22/%3E%3Cpath%20d%3D%22M18%2011v5m0%2010v5M8%2021h5m10%200h5%22/%3E%3C/g%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vc2NvdXQiPjxkZWZzPjxsaW5lYXJHcmFkaWVudCBpZD0iaGVtb3Njb3V0LWciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBzdG9wLWNvbG9yPSIjZmY2YWE5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZDMxMjVmIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9InVybCgjaGVtb3Njb3V0LWcpIi8+PHBhdGggc3Ryb2tlPSIjZmZmIiBzdHJva2Utb3BhY2l0eT0iLjUiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBkPSJtNDcuNSA0Ny41IDQgNCIvPjxjaXJjbGUgY3g9IjI3LjUiIGN5PSIyNy41IiByPSI5IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii4yNSIvPjxwYXRoIGZpbGw9IiNmZmYiIGZpbGwtcnVsZT0iZXZlbm9kZCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMjcuNSAyNy41KSByb3RhdGUoOTApIiBkPSJNMCAtMTUuNUgxMi4wOVExNS41IC0xNS41IDE1LjUgLTEyLjA5VjBBMTUuNSAxNS41IDAgMSAxIDAgLTE1LjVaTTAgLTlBOSA5IDAgMSAwIDAgOUE5IDkgMCAxIDAgMCAtOVoiLz48L3N2Zz4=">
 "##
 
 const CONTENT: str = r##"</head><body>
