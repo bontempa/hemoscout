@@ -14,6 +14,10 @@ The page shell, `/health` and `/version` are public. API calls require the `hemo
 
 `passwordless_lan = IFACE/PREFIX` in `[server]` replaces `token_file`, with `bind` set to this machine's private IPv4 address on that interface. **Everyone on that network can then see the page and run, pause or resume searches.** Linux checks each connection: it must arrive on that interface from an address inside the prefix (16 to 30), so VPN, container and other networks are refused. Only the exact `http://ADDRESS:PORT` works, not a machine name, and proxies are refused. Every POST must also come from the page itself, so another website cannot trigger actions. On the machine itself only `http://127.0.0.1:PORT/health` answers.
 
+### The same page over Tailscale
+
+With `passwordless_lan` set, `tailscale_bind` (this machine's Tailscale IPv4 address), `tailscale_name` (its full MagicDNS name, optional) and `tailscale_devices` (up to 16 device addresses) open the page to those devices only, at `http://MACHINE:PORT` or the address. Other devices on the tailnet are refused. Linux checks that each connection arrived on `tailscale0`; a listed address arriving on another interface is refused. Tailscale may start later or restart without affecting this. The Host, Origin and proxy rules above apply here too.
+
 ## What the numbers mean
 
 - **Run now** starts a manual cycle. It ignores search hours and the schedule pause, but not the search limits. **Pause** affects future automatic starts; it does not cancel a run. Actions return 409 while a child is busy.

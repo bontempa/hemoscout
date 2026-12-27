@@ -119,6 +119,14 @@ priv fn server_setting(mut s: ServerRules, k: str, v: str, n: u64) fails { Usage
     else if k == "allow_hosts" { s.hosts = words(std.text.lower(v)) }
     else if k == "secure_cookie" { s.secure = yes_no(v, n)? }
     else if k == "passwordless_lan" { s.lan = v.clone() }
+    else if k == "tailscale_bind" { s.tailnet = v.clone() }
+    else if k == "tailscale_name" { s.tailnet_name = std.text.lower(v) }
+    else if k == "tailscale_devices" {
+        for device in words(v) {
+            if !s.tailnet_devices.is_empty() { s.tailnet_devices.push(",") }
+            s.tailnet_devices.push(device)
+        }
+    }
     else { fail bad_line(n, "unknown setting $k") }
 }
 

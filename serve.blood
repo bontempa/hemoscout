@@ -26,6 +26,9 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
     let s = rules.server.clone()
     let token = ""
     if s.lan.is_empty() {
+        if !s.tailnet.is_empty() || !s.tailnet_name.is_empty() || !s.tailnet_devices.is_empty() {
+            fail Usage { message: "tailscale settings need passwordless_lan" }
+        }
         if s.token_file.is_empty() { fail Problem { message: "serve needs token_file or passwordless_lan in [server]" } }
         token = read_token(s.token_file)?
     } else {
@@ -34,6 +37,9 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
         }
         if !lan_ok(s, -1, 2) {
             fail Usage { message: "passwordless_lan needs an active private IPv4 interface matching bind and prefix (16..30)" }
+        }
+        if s.tailnet.is_empty() && !(s.tailnet_name.is_empty() && s.tailnet_devices.is_empty()) {
+            fail Usage { message: "tailscale settings need tailscale_bind" }
         }
     }
     state_dir(o.state)?
@@ -51,8 +57,8 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "bind needs an IP address" }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
     defer close_signals(move watcher)
-    // Listener 0 serves the application. Listener 1, only without a token, answers loopback /health.
-    let listeners: Vec<std.os.Fd> = Vec.with_capacity(2)
+    // Listener 0 serves the application. Without a token, 1 answers loopback /health and 2 serves Tailscale.
+    let listeners: Vec<std.os.Fd> = Vec.with_capacity(3)
     defer close_listeners(move listeners)
     let addresses: Vec<std.sys.SocketAddr> = [addr]
     if !s.lan.is_empty() {
@@ -69,6 +75,13 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
         if i == 0 && !s.lan.is_empty() && !lan_ok(s, listeners[i].borrow().raw_fd(), 1) {
             fail Problem { message: "cannot restrict the listener to the private network" }
         }
+    }
+    if !s.tailnet.is_empty() {
+        let raw = Lan.tailnet_listen(std.bytes.of_str(s.tailnet), std.bytes.of_str(s.tailnet_devices), s.port.to_u32())
+        if raw < 0 { fail Problem { message: "tailscale_bind and tailscale_devices need Tailscale IPv4 addresses and a free port" } }
+        listeners.push(std.os.from_raw(raw))
+    }
+    for i in 0..listeners.len() {
         std.sys.Net.set_nonblocking(listeners[i], true)?
         std.sys.Poll.register(mut poll, listeners[i].borrow().raw_fd(), std.sys.Token { raw: 4+i }, std.sys.Interest.of(.Readable))?
         resume.push(0)
@@ -85,7 +98,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
     let events: Vec<std.sys.PollEvent> = []
     let clients: Vec<WebClient> = Vec.with_capacity(CLIENT_LIMIT)
     defer close_clients(mut poll, move clients)
-    let next_token: u64 = 5
+    let next_token: u64 = 6
     let due = std.sys.Clock.now()
     while true {
         let now = std.sys.Clock.now()
@@ -131,7 +144,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
             if e.token.raw >= 4 && e.token.raw < 4+listeners.len() {
                 let index = e.token.raw-4
                 next_token += 1
-                if (try accept_client(mut poll, listeners[index], mut clients, next_token, s, index == 1)) is .Err(err) {
+                if (try accept_client(mut poll, listeners[index], mut clients, next_token, s, index)) is .Err(err) {
                     // With no descriptors left the listener stays readable; pause instead of spinning.
                     if err.kind != .WouldBlock {
                         unregister(mut poll, listeners[index].borrow().raw_fd())

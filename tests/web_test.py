@@ -109,15 +109,23 @@ class Web(Case):
         def settings(lan="lo/22", bind=ip, extra=""):
             self.configure(extra=f"[server]\nport = {port}\nbind = {bind}\npasswordless_lan = {lan}\n{extra}")
 
+        tailnet = ("tailscale_bind = 100.100.4.7\ntailscale_name = fixture.example.ts.net\n"
+                   "tailscale_devices = 100.100.4.9 100.100.4.11\n")
+        for a, b in (("100.100.4.7", ip), ("100.100.4.9", "10.20.4.9"), ("100.100.4.9", "100.100.4.7"),
+                     ("tailscale_bind = 100.100.4.7\n", ""), ("100.100.4.9 100.100.4.11", "")):
+            settings(extra=tailnet.replace(a, b))
+            self.finish(self.spawn("serve"), (1, 2), 3)
+        self.configure(extra=f"[server]\nport = {port}\ntoken_file = {self.root}/token\n{tailnet}")
+        self.finish(self.spawn("serve"), (1, 2), 3)
         for kw in (dict(lan="lo/21"), dict(lan="lo/0"), dict(lan="missing/22"), dict(bind="0.0.0.0"),
                    dict(bind="127.0.0.2"), dict(extra=f"token_file = {self.root}/token\n"),
                    dict(extra="allow_hosts = other\n"), dict(extra="secure_cookie = yes\n")):
             settings(**kw)
             self.finish(self.spawn("serve"), (1, 2), 3)
 
-        def ask(path, status=200, src="127.0.7.254", post=False, local=False, **override):
-            target = "127.0.0.1" if local else "127.0.0.2"
-            headers = {"Host": f"127.0.0.1:{port}" if local else host}
+        def ask(path, status=200, src="127.0.7.254", post=False, local=False, tail="", **override):
+            target = "127.0.0.1" if local else "127.0.0.3" if tail else "127.0.0.2"
+            headers = {"Host": f"127.0.0.1:{port}" if local else f"{tail}:{port}" if tail else host}
             if post:
                 headers.update({"Origin": "http://" + headers["Host"], "Content-Type": "application/json", "X-Hemoscout": "1"})
             headers.update({k.replace("_", "-"): v for k, v in override.items()})
@@ -135,7 +143,7 @@ class Web(Case):
             finally:
                 c.close()
 
-        settings()
+        settings(extra=tailnet)
         p = self.spawn("serve")
 
         def ready():
@@ -171,6 +179,19 @@ class Web(Case):
         ask(APP + "pause", 204, post=True)
         self.assertEqual(json.loads((self.state / "paused.json").read_text()), ["radarr"])
         ask(APP + "resume", 204, post=True)
+        # The listed Tailscale devices, by address, full name or short name; nobody else.
+        for name in ("100.100.4.7", "fixture.example.ts.net", "fixture"):
+            self.assertIn(b"hemoscout", ask("/", src="127.1.4.9", tail=name))
+            ask(APP + "pause", 204, src="127.1.4.11", post=True, tail=name)
+            ask(APP + "resume", 204, src="127.1.4.9", post=True, tail=name)
+        for src in ("127.1.4.10", "127.1.4.7", "127.0.0.1"):
+            ask(OV, None, src=src, tail="fixture")
+        for name in (ip, "other", "localhost"):
+            ask(OV, 403, src="127.1.4.9", tail=name)
+        ask(OV, 403, Host=f"fixture:{port}")
+        ask(APP + "pause", 403, src="127.1.4.9", post=True, tail="fixture", Origin="http://" + host)
+        ask(APP + "pause", 403, src="127.1.4.9", post=True, tail="fixture", X_Forwarded_For=ip)
+        self.assertEqual(json.loads((self.state / "paused.json").read_text()), [])
         p.terminate()
         self.finish(p, timeout=5)
 

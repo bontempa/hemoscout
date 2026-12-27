@@ -44,6 +44,10 @@ pub struct ServerRules {
     pub secure: bool = false
     /// `IFACE/PREFIX`: no token, for this private network only.
     pub lan: str = ""
+    /// This machine's Tailscale address, its full MagicDNS name and the devices let in, comma-separated.
+    pub tailnet: str = ""
+    pub tailnet_name: str = ""
+    pub tailnet_devices: str = ""
 }
 
 /// A setting of a `[tidy NAME]` section, checked by the job that owns it.

@@ -4,10 +4,13 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <string.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #define LOCAL 0x0a140407u  // 10.20.4.7
+#define TAILNET 0x64640407u  // 100.100.4.7, really 127.0.0.3. 127.1.X.Y represents 100.100.X.Y.
+unsigned if_nametoindex(const char *name) { return strcmp(name, "tailscale0") ? 0 : 1; }
 static struct sockaddr_in ip = {.sin_family = AF_INET}, mask = {.sin_family = AF_INET};
 static struct ifaddrs nic = {.ifa_name = "lo", .ifa_flags = IFF_UP | IFF_BROADCAST,
     .ifa_addr = (struct sockaddr *)&ip, .ifa_netmask = (struct sockaddr *)&mask};
@@ -24,6 +27,7 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
     if (addr->sa_family != AF_INET || len != sizeof(struct sockaddr_in)) return -1;
     struct sockaddr_in a = *(const struct sockaddr_in *)addr;
     if (a.sin_addr.s_addr == htonl(LOCAL)) a.sin_addr.s_addr = htonl(0x7f000002u);
+    else if (a.sin_addr.s_addr == htonl(TAILNET)) a.sin_addr.s_addr = htonl(0x7f000003u);
     else if (a.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) return -1;
     return syscall(SYS_bind, fd, &a, len);
 }
@@ -32,6 +36,8 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *len) {
     int rc = syscall(SYS_getsockname, fd, addr, len);
     if (!rc && addr->sa_family == AF_INET && ((struct sockaddr_in *)addr)->sin_addr.s_addr == htonl(0x7f000002u))
         ((struct sockaddr_in *)addr)->sin_addr.s_addr = htonl(LOCAL);
+    if (!rc && addr->sa_family == AF_INET && ((struct sockaddr_in *)addr)->sin_addr.s_addr == htonl(0x7f000003u))
+        ((struct sockaddr_in *)addr)->sin_addr.s_addr = htonl(TAILNET);
     return rc;
 }
 
@@ -46,6 +52,10 @@ int getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
     // 127.0.X.Y represents 10.20.X.Y. A separate source simulates lookup failure.
     uint32_t src = ntohl(p->sin_addr.s_addr);
     if (src == 0x7f000001u) return -1;
+    if (local.sin_addr.s_addr == htonl(TAILNET)) {
+        p->sin_addr.s_addr = htonl(0x64640000u | (src & 0xffff));
+        return 0;
+    }
     p->sin_addr.s_addr = htonl(0x0a140000u | (src & 0xffff));
     return 0;
 }

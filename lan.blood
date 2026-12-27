@@ -1,19 +1,40 @@
-/// Password-free access for one private network. Linux checks the listener and each accepted
+/// Password-free access for one private network and, if set, named Tailscale devices. Linux checks the listener and each accepted
 /// socket; nothing in the HTTP request can grant it.
 namespace hemoscout
+
+// Listeners by position. The first is the application, on the network or on loopback with a token.
+const HEALTH: u64 = 1
+const TAILNET: u64 = 2
 
 pub extern service Lan {
     fn local(fd: i32) -> i32 = "hemoscout_local";
     fn check(fd: i32, addr: [u8], network: [u8], listener: i32) -> i32 = "hemoscout_lan";
+    fn tailnet_listen(addr: [u8], devices: [u8], port: u32) -> i32 = "hemoscout_tailnet_listen";
+    fn tailnet_peer(fd: i32, addr: [u8], devices: [u8]) -> u32 = "hemoscout_tailnet_peer";
 }
 
 priv fn lan_ok(s: ServerRules, fd: i32, listener: i32) -> bool needs { Lan } {
     Lan.check(fd, std.bytes.of_str(s.bind), std.bytes.of_str(s.lan), listener) == 1
 }
 
-/// The only Host accepted from the network, or nothing when a token guards the page.
-priv fn lan_host(s: ServerRules) -> str {
-    if s.lan.is_empty() { return "" }
-    if s.port == 80 { return s.bind.clone() }
-    "${s.bind}:${s.port}"
+priv fn tailnet_ok(s: ServerRules, fd: i32) -> bool needs { Lan } {
+    Lan.tailnet_peer(fd, std.bytes.of_str(s.tailnet), std.bytes.of_str(s.tailnet_devices)) != 0
+}
+
+priv fn authority(name: str, port: u64) -> str {
+    if port == 80 { return name.clone() }
+    "$name:$port"
+}
+
+/// The only Hosts accepted on a listener, or none when a token guards the page.
+priv fn open_hosts(s: ServerRules, channel: u64) -> Vec<str> {
+    if channel == HEALTH { return [authority("127.0.0.1", s.port)] }
+    if s.lan.is_empty() { return [] }
+    if channel != TAILNET { return [authority(s.bind, s.port)] }
+    let hosts = [authority(s.tailnet, s.port)]
+    if !s.tailnet_name.is_empty() {
+        hosts.push(authority(s.tailnet_name, s.port))
+        hosts.push(authority(s.tailnet_name.split(".")[0], s.port))
+    }
+    hosts
 }

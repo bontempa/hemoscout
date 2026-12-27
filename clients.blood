@@ -17,13 +17,13 @@ pub struct Exchange {
 
 pub linear struct WebClient {
     pub fd: std.os.Fd
-    pub health_only: bool
+    pub channel: u64
     pub token: u64
     pub io: Exchange
 }
 
 /// The reply to a complete request, or none while more bytes are due.
-priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8], health_only: bool) -> Option<Reply> needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, bytes: [u8], channel: u64) -> Option<Reply> needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
     let start = find_break(bytes)
     if start == 0 {
         if bytes.len() >= HEAD_LIMIT { return .Some(refuse(431, "headers too large")) }
@@ -33,12 +33,9 @@ priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys
     let head = std.text.from_utf8_lossy(bytes[0..start-4])
     if head.starts_with("HEAD ") { return .Some(Reply { status: "405 Method Not Allowed", body: "" }) }
     let reply = try {
-        let authority = if health_only {
-            if s.rules.server.port == 80 { "127.0.0.1" } else { "127.0.0.1:${s.rules.server.port}" }
-        } else { lan_host(s.rules.server) }
-        let req = parse_request(head, s.host, s.rules.server.hosts, authority)?
+        let req = parse_request(head, s.host, s.rules.server.hosts, open_hosts(s.rules.server, channel))?
         // A loopback probe never reaches the application.
-        if health_only {
+        if channel == HEALTH {
             if req.post || req.length != 0 || bytes.len() != start || req.path != "/health" {
                 return .Some(refuse(403, "health checks only"))
             }
@@ -70,7 +67,7 @@ priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sy
     }
     let ended = std.sys.Net.recv_upto(c.fd, mut c.io.bytes, HEAD_LIMIT + BODY_LIMIT - c.io.bytes.len())? == 0
     if ended { return expire(mut poll, mut c)? }
-    let reply = answer(mut s, mut poll, mut slot, c.io.bytes.view_of(), c.health_only)
+    let reply = answer(mut s, mut poll, mut slot, c.io.bytes.view_of(), c.channel)
     if reply is .Some(r) { start_reply(mut poll, mut c, r, std.sys.Clock.now())? }
     true
 }
@@ -97,10 +94,11 @@ priv fn drop_client(mut poll: std.sys.Poller, mut clients: Vec<WebClient>, i: u6
     if clients.try_remove(i) is .Some(c) { close_client(mut poll, move c) }
 }
 
-priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, rules: ServerRules, health_only: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Lan } fails { std.sys.IoError } {
+priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients: Vec<WebClient>, token: u64, rules: ServerRules, channel: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Lan } fails { std.sys.IoError } {
     // Check the peer first, so a refused one cannot displace a waiting client.
     let fd = std.sys.Net.accept_nonblocking(listener)?
-    let allowed = if health_only { Lan.local(fd.borrow().raw_fd()) == 1 }
+    let allowed = if channel == HEALTH { Lan.local(fd.borrow().raw_fd()) == 1 }
+        else if channel == TAILNET { tailnet_ok(rules, fd.borrow().raw_fd()) }
         else { rules.lan.is_empty() || lan_ok(rules, fd.borrow().raw_fd(), 0) }
     if !allowed { std.sys.Net.close_quiet(move fd); return }
     // When full, make room by closing the oldest connection that has sent nothing.
@@ -114,7 +112,7 @@ priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients
         std.sys.Net.close_quiet(move fd)
         fail err.clone()
     }
-    clients.push(WebClient { fd: move fd, token, health_only, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
+    clients.push(WebClient { fd: move fd, token, channel, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
 }
 
 priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
