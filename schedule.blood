@@ -89,7 +89,7 @@ priv fn tick(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.I
     s.warning = ""
 }
 
-// Blood 0.0.23 keeps IoChild's capture fd private. In this single-threaded
+// Blood 0.0.25 keeps IoChild's capture fd private. In this single-threaded
 // process the only new pipe across spawn_io is the merged output pipe.
 // Borrow its number for Poll only; IoChild retains ownership and performs I/O.
 priv fn pipes() -> Vec<i32> needs { std.sys.Fs } {

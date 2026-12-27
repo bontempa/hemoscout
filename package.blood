@@ -1,9 +1,9 @@
 Package {
     name: "hemoscout"
     version: "0.1.0"
-    toolchain: "0.0.23"
+    toolchain: "0.0.25"
     entry: "hemoscout.main"
     // std.os.lstat exposes the owner UID; no application C symbols.
     ffi: Ffi {}
-    deps: [Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "f3fc22cb0beab5bef698feaf274a7d472deb61af", path: "pkg/fuzzy" } }]
+    deps: [Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/fuzzy" } }]
 }

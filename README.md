@@ -20,7 +20,7 @@ Each search is saved to disk before it is sent, so a crash cannot repeat it. If 
 
 ## Build
 
-You need Blood 0.0.23, Clang 16 or newer, and LLD. hemoscout runs on Linux.
+You need Blood 0.0.25, Clang 16 or newer, and LLD. hemoscout runs on Linux.
 
 ```sh
 blood pkg fetch
