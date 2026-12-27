@@ -1,0 +1,19 @@
+/// Password-free access for one private network. Linux checks the listener and each accepted
+/// socket; nothing in the HTTP request can grant it.
+namespace hemoscout
+
+pub extern service Lan {
+    fn local(fd: i32) -> i32 = "hemoscout_local";
+    fn check(fd: i32, addr: [u8], network: [u8], listener: i32) -> i32 = "hemoscout_lan";
+}
+
+priv fn lan_ok(s: ServerRules, fd: i32, listener: i32) -> bool needs { Lan } {
+    Lan.check(fd, std.bytes.of_str(s.bind), std.bytes.of_str(s.lan), listener) == 1
+}
+
+/// The only Host accepted from the network, or nothing when a token guards the page.
+priv fn lan_host(s: ServerRules) -> str {
+    if s.lan.is_empty() { return "" }
+    if s.port == 80 { return s.bind.clone() }
+    "${s.bind}:${s.port}"
+}

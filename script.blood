@@ -219,7 +219,7 @@ async function refresh(){
   try{
     const [d,review]=await Promise.all([api('/api/overview'),api('/api/review')]);
     if(id!==serial)return;
-    display(true);lastData=d;
+    display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan;
     $('nav a[href="#review"]').hidden=!review.length;text($('#count'),review.length);
     navigate();summary(d,review);
     if(tab==='review')entries($('#items'),review,'items');

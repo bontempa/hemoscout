@@ -42,6 +42,8 @@ pub struct ServerRules {
     pub token_file: str = ""
     pub hosts: Vec<str> = []
     pub secure: bool = false
+    /// `IFACE/PREFIX`: no token, for this private network only.
+    pub lan: str = ""
 }
 
 /// A setting of a `[tidy NAME]` section, checked by the job that owns it.

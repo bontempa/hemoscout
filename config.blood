@@ -118,6 +118,7 @@ priv fn server_setting(mut s: ServerRules, k: str, v: str, n: u64) fails { Usage
     else if k == "token_file" { s.token_file = v.clone() }
     else if k == "allow_hosts" { s.hosts = words(std.text.lower(v)) }
     else if k == "secure_cookie" { s.secure = yes_no(v, n)? }
+    else if k == "passwordless_lan" { s.lan = v.clone() }
     else { fail bad_line(n, "unknown setting $k") }
 }
 

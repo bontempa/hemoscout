@@ -35,7 +35,7 @@ Set `BLOOD_CPU=generic` when building for an older processor than your own.
 1. Copy [the example settings](contrib/hemoscout.example.conf) to `~/.config/hemoscout/hemoscout.conf` and edit them.
 2. Create the page's access token: `hemoscout new-token ~/.config/hemoscout/token`
 3. Try one cycle without sending anything: `hemoscout run movies --dry-run`
-4. Start the page and scheduler: `hemoscout serve`, then open http://127.0.0.1:8877 and sign in with the token in that file.
+4. Start the page and scheduler: `hemoscout serve`, then open http://127.0.0.1:8877 and sign in with the token in that file. A private network can [go without a token](docs/dashboard.md#without-a-password-on-one-network).
 
 [contrib/hemoscout.service](contrib/hemoscout.service) runs it as a systemd user service. [docs/dashboard.md](docs/dashboard.md) covers the page, remote access and the API.
 

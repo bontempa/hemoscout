@@ -31,6 +31,8 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
 priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
     let url = req.path.split("?")
     let path = url[0].clone()
+    let lan = !s.rules.server.lan.is_empty()
+    if lan && (path == "/login" || path == "/logout") { return refuse(404,"not found") }
     let now = now_seconds()
     if !req.post {
         if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
@@ -43,7 +45,7 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.
         remember_session(mut s.sessions, id, now)
         return set_cookie(id, s.rules.server.secure)
     }
-    if !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
+    if !lan && !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
     if path == "/logout" && req.post {
         for i in 0..s.sessions.len() {
             if same(s.sessions[i].id, req.cookie) { let _ = s.sessions.try_remove(i); break }

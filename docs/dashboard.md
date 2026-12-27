@@ -10,6 +10,10 @@ Keep plain HTTP on loopback or a trusted network. For remote use, terminate HTTP
 
 The page shell, `/health` and `/version` are public. API calls require the `hemoscout` session cookie or an `Authorization: Bearer …` header. Sessions expire after 12 hours, when displaced by newer sessions (32 maximum), at sign-out or on restart. Every POST, including `/login` and `/logout`, needs `Content-Type: application/json` and `X-Hemoscout: 1`. When present, Origin must match Host. The body limit is 4096 bytes. To revoke a token, create a fresh file, update the settings and restart.
 
+### Without a password on one network
+
+`passwordless_lan = IFACE/PREFIX` in `[server]` replaces `token_file`, with `bind` set to this machine's private IPv4 address on that interface. **Everyone on that network can then see the page and run, pause or resume searches.** Linux checks each connection: it must arrive on that interface from an address inside the prefix (16 to 30), so VPN, container and other networks are refused. Only the exact `http://ADDRESS:PORT` works, not a machine name, and proxies are refused. Every POST must also come from the page itself, so another website cannot trigger actions. On the machine itself only `http://127.0.0.1:PORT/health` answers.
+
 ## What the numbers mean
 
 - **Run now** starts a manual cycle. It ignores search hours and the schedule pause, but not the search limits. **Pause** affects future automatic starts; it does not cancel a run. Actions return 409 while a child is busy.

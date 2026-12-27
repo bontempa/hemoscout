@@ -4,9 +4,11 @@ import http.client
 import json
 import select
 import socket
+import subprocess
 import threading
 import time
 from contextlib import contextmanager, ExitStack
+from pathlib import Path
 from fake_arr import Case, HOST, event, movie, now, reserve, until
 from cycle_test import STATUS
 
@@ -92,6 +94,85 @@ class Web(Case):
         self.assertTrue({"httponly", "path=/", "samesite=strict", "max-age=43200"} <= flags)
         self.assertEqual("secure" in flags, secure)
         return ["Cookie: " + cookie]
+
+    def test_passwordless_lan(self):
+        """A preloaded adapter presents loopback as a fictional 10.20.4.7/22; 127.0.X.Y is peer 10.20.X.Y."""
+        adapter = self.root / "lan.so"
+        source = Path(__file__).with_name("lan_fixture.c")
+        subprocess.run(["cc", "-Wall", "-Werror", "-shared", "-fPIC", source, "-o", adapter], check=True)
+        self.env = dict(self.env, LD_PRELOAD=str(adapter))
+        ip = "10.20.4.7"
+        with reserve() as sock:
+            port = sock.getsockname()[1]
+        host = f"{ip}:{port}"
+
+        def settings(lan="lo/22", bind=ip, extra=""):
+            self.configure(extra=f"[server]\nport = {port}\nbind = {bind}\npasswordless_lan = {lan}\n{extra}")
+
+        for kw in (dict(lan="lo/21"), dict(lan="lo/0"), dict(lan="missing/22"), dict(bind="0.0.0.0"),
+                   dict(bind="127.0.0.2"), dict(extra=f"token_file = {self.root}/token\n"),
+                   dict(extra="allow_hosts = other\n"), dict(extra="secure_cookie = yes\n")):
+            settings(**kw)
+            self.finish(self.spawn("serve"), (1, 2), 3)
+
+        def ask(path, status=200, src="127.0.7.254", post=False, local=False, **override):
+            target = "127.0.0.1" if local else "127.0.0.2"
+            headers = {"Host": f"127.0.0.1:{port}" if local else host}
+            if post:
+                headers.update({"Origin": "http://" + headers["Host"], "Content-Type": "application/json", "X-Hemoscout": "1"})
+            headers.update({k.replace("_", "-"): v for k, v in override.items()})
+            c = http.client.HTTPConnection(target, port, timeout=3, source_address=(src, 0))
+            try:
+                c.request("POST" if post else "GET", path, "{}" if post else None,
+                          {k: v for k, v in headers.items() if v is not None})
+                r = c.getresponse()
+                self.assertEqual(r.status, status, path)
+                self.assertIsNone(r.getheader("Set-Cookie"))
+                return r.read()
+            except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
+                if status is not None:
+                    raise
+            finally:
+                c.close()
+
+        settings()
+        p = self.spawn("serve")
+
+        def ready():
+            if p.poll() is not None:
+                self.fail("server exited at startup")
+            try:
+                return ask("/health", src="127.0.0.1", local=True) == b"ok"
+            except ConnectionRefusedError:
+                return False
+
+        until(ready)
+        self.assertIn(b"hemoscout", ask("/"))
+        until(lambda: json.loads(ask(OV))["running"] is None and (self.state / "status-radarr.json").exists(), 15)
+        self.assertTrue(json.loads(ask(OV))["passwordless_lan"])
+        for path in ("/api/events", "/api/review", "/api/waiting/radarr"):
+            ask(path)
+        # Loopback answers /health and nothing else; the host is not a network client.
+        for path in ("/", OV, "/version", "/health?x"):
+            ask(path, 403, src="127.0.0.1", local=True)
+        ask(APP + "pause", 403, src="127.0.0.1", local=True, post=True)
+        for src in ("127.0.3.255", "127.0.8.0", "127.0.4.0", "127.0.7.255", "127.0.4.7"):
+            ask(OV, None, src=src)
+            ask(APP + "pause", None, src=src, post=True)
+        ask("/login", 404, post=True)
+        ask("/logout", 404, post=True)
+        for bad in (dict(Origin=None), dict(Origin="http://other"), dict(Origin="null"), dict(Host="other"),
+                    dict(X_Hemoscout=None), dict(X_Forwarded_For=ip), dict(Forwarded="for=" + ip)):
+            ask(APP + "pause", 403, post=True, **bad)
+        ask(OV, 403, Host="localhost")
+        ask(OV, 403, Origin="http://other")
+        ask(APP + "pause", 415, post=True, Content_Type="text/plain")
+        self.assertFalse((self.state / "paused.json").exists())
+        ask(APP + "pause", 204, post=True)
+        self.assertEqual(json.loads((self.state / "paused.json").read_text()), ["radarr"])
+        ask(APP + "resume", 204, post=True)
+        p.terminate()
+        self.finish(p, timeout=5)
 
     def test_token_required_at_start(self):
         self.setup_server(token=False)

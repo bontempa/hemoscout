@@ -40,7 +40,7 @@ test "fourteen UTC days include today, not previews or expired entries" {
 }
 
 test "session and bearer use the hemoscout names" {
-    let request = parse_request("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: unrelated=X; hemoscout=abc; b=2\r\nAuthorization: Bearer abc", "machine", []) catch { Problem { .. } => { assert false; return } }
+    let request = parse_request("GET /api/overview HTTP/1.1\r\nHost: localhost\r\nCookie: unrelated=X; hemoscout=abc; b=2\r\nAuthorization: Bearer abc", "machine", [], "") catch { Problem { .. } => { assert false; return } }
     assert request.cookie == "abc" && request.bearer == "abc"
     assert set_cookie("id",false).cookie.starts_with("hemoscout=id;")
 }

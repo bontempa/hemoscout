@@ -156,5 +156,6 @@ priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Rand
         }
     }
     let days = chart_days(s.history,s.rules.apps,now)
-    "{\"now\":$now,\"version\":\"$VERSION\",\"apps\":[$apps],\"tidy\":${std.json.encode(tidy)},\"running\":${std.json.encode(s.job)},\"days\":${std.json.encode(days)},\"warning\":${std.json.encode(s.warning)}}"
+    let open = !s.rules.server.lan.is_empty()
+    "{\"now\":$now,\"version\":\"$VERSION\",\"passwordless_lan\":$open,\"apps\":[$apps],\"tidy\":${std.json.encode(tidy)},\"running\":${std.json.encode(s.job)},\"days\":${std.json.encode(days)},\"warning\":${std.json.encode(s.warning)}}"
 }
