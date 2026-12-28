@@ -67,7 +67,7 @@ command('Test connection').onclick();assert.equal(posts.length,0);
 field('url').value=original.url;field('url').oninput();field('missing_batch').value='8';field('missing_group').checked=true;
 editor.elements.find(n=>n.name==='live'&&n.value==='true').checked=true;
 editor.onsubmit(submit);await tick();body=posts.pop()[1];assert.equal(body.live,true);assert.equal(body.missing_batch,8);
-assert.equal(body.only_tags,'tv, new');assert.equal(body.missing_group,true);assert.ok(!('key' in body));
+assert.deepEqual([...body.only_tags],['tv','new']);assert.equal(body.missing_group,true);assert.ok(!('key' in body));
 for(const kind of ['lidarr','readarr','whisparr','whisparr3']){
   ctx.appEditor({...original,type:kind});const payload=ctx.appBody(editor.elements);
   assert.equal('missing_group' in payload,kind!=='whisparr3');assert.ok(!('upgrade' in payload));assert.ok(!('adaptive' in payload));

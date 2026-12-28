@@ -290,7 +290,9 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, 
         Problem { message, .. } => { c.status.error = message }
         std.sys.IoError { kind, .. } => { c.status.error = kind.message() }
     }
+    let imports = notify_imports(r, c, a)
     finish_observations(mut c, a)
+    if c.status.results.note != "Cannot save outcomes" { notify_event(r, c.dir, "import", "Verified imports", imports) }
     let now = now_seconds()
     c.status.checked = now
     for s in c.book.latest.values_view() { count_search(mut c.status, s, now) }
@@ -303,6 +305,7 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, 
     replace_file("${c.dir}/waiting-${a.name}.json", std.json.encode(c.waiting))?
     cycle_event(c, "cycle", action, Candidate { id: 0 }, reason)?
     compact_events(c.dir, now)?
+    if a.live && !c.dry && c.skipped.is_empty() { notify_problem(r, c.dir, "${a.name} cycle", !c.status.ok, true) }
     if c.status.ok { 0 } else { 1 }
 }
 

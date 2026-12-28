@@ -182,7 +182,9 @@ priv fn tidy_health(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Ra
     for m in t.state.marks { if t.state.checked < m.at || t.state.checked - m.at < 86400 { recent.push(m.clone()) } }
     t.state.marks = move recent
     for a in apps {
+        let before = t.state.warnings.len()
         health_app(mut t, r, a, policy)?
         if t.interrupted { break }
+        if t.state.live { notify_problem(r, t.dir, "${a.name} health", t.state.warnings.len() > before, false) }
     }
 }

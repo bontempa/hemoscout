@@ -206,6 +206,7 @@ function appBody(inputs){
     if(!input.name||input.type==='radio'||input.closest('[hidden]'))continue;
     const value=input.value.trim();
     if(input.type==='checkbox')body[input.name]=input.checked;
+    else if(input.name.endsWith('_tags')){const tags=value.split(/[\s,]+/).filter(Boolean);if(tags.length)body[input.name]=tags}
     else if(value)body[input.name]=input.type==='number'?Number(value):value;
   }
   return body;

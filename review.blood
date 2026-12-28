@@ -69,6 +69,7 @@ priv fn review_hook(r: Rules, hook: str) needs { std.sys.Fs, std.sys.Process } f
 }
 
 priv fn review_trigger(mut t: TidyRun, r: Rules, mut rows: Vec<ReviewItem>, active: Vec<str>) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if t.state.live { notify_reviews(r, t.dir, rows, active) }
     let hook = tidy_setting(r, "queue", "hook", "")
     let now = now_seconds()
     if !t.state.live || hook.is_empty() || now < t.state.last_hook || now - t.state.last_hook < 120 { return }
