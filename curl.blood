@@ -1,0 +1,63 @@
+/// HTTPS through the system's `curl`. Blood's own TLS is not audited yet, so keys and message addresses never use it.
+/// Only one-shot commands call this; the web server never does.
+namespace hemoscout
+
+const CURL_REPLY: u64 = 67108864
+
+/// Values go to curl on standard input, never in its arguments, where other users could read them.
+priv fn curl_value(name: str, value: str) -> str fails { Problem } {
+    let out = "$name = \""
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c == 127 { fail Problem { message: "unexpected character in a request" } }
+    }
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"\n")
+    out
+}
+
+/// A JSON request, or a GET when the body is empty and the method says so. Redirects are not followed.
+priv fn curl_call(method: str, url: str, headers: Vec<str>, body: str, seconds: u64, verify: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    if !url.starts_with("https://") && !url.starts_with("http://") { fail Problem { message: "bad address" } }
+    let config = curl_value("url", url)?
+    config.push(curl_value("request", method)?)
+    for h in headers { config.push(curl_value("header", h)?) }
+    if !body.is_empty() {
+        config.push(curl_value("header", "Content-Type: application/json")?)
+        config.push(curl_value("data-raw", body)?)
+    }
+    let cmd = std.sys.command("curl")
+    cmd.args = ["-q", "--silent", "--globoff", "--proto", "=http,https", "--max-time", "$seconds", "--connect-timeout", "5", "--max-filesize", "$CURL_REPLY", "--write-out", "\n%{http_code}", "--config", "-"]
+    if !verify { cmd.args.push("--insecure") }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd, opts) ?? fail Problem { message: "HTTPS needs curl on the PATH" }
+    let until = std.sys.Clock.now() + (seconds + 2) * 1000000000
+    let out = std.bytes.Bytes.new()
+    let good = (try child.write_all(std.bytes.of_str(config))).is_ok()
+    child.close_stdin()
+    while good {
+        let now = std.sys.Clock.now()
+        if now >= until || out.len() > CURL_REPLY + 16 { good = false; break }
+        let n = child.read_stdout_within(mut out, until - now) ?? { good = false; break }
+        if n == 0 { break }
+    }
+    if !good { std.sys.IoChild.abort(move child); fail Problem { message: "no answer" } }
+    let exit = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown
+    if exit != .Code(0) {
+        let why = match exit { .Code(6) => "host name not found", .Code(7) => "connection refused", .Code(28) => "took too long", .Code(35) => "TLS handshake failed", .Code(60) => "certificate not trusted", .Code(127) => "HTTPS needs curl on the PATH", _ => "no answer" }
+        fail Problem { message: why }
+    }
+    let text = std.text.from_utf8_slice(out.view_of()) ?? fail Problem { message: "reply is not UTF-8" }
+    let end = text.rfind("\n") ?? fail Problem { message: "incomplete reply" }
+    let code = std.num.parse_u64(text[end + 1..]) ?? 0
+    if code == 401 { fail Problem { message: "API key refused", code: 401 } }
+    if code < 200 || code > 299 { fail Problem { message: "HTTP $code", code, detail: text[0..std.num.min(end, 2000)].clone() } }
+    text[0..end].clone()
+}
+
+test "values cannot leave their quotes" {
+    assert curl_value("header", "a\"b\\c")? == "header = \"a\\\"b\\\\c\"\n"
+    assert (try curl_value("url", "http://a\nurl = file:///etc")).is_err()
+}

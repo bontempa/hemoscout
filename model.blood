@@ -7,9 +7,13 @@ pub struct Pass {
     pub batch: u64 = 1
     pub cap: u64 = 1
     pub cooldown_days: u64 = 21
+    /// Search the whole season, artist or author instead of one item.
+    pub group: bool = false
+    /// Extra tags this pass leaves alone, on top of `skip_tags`.
+    pub skip_tags: Vec<str> = []
 }
 
-/// One Radarr or Sonarr server.
+/// One server. kind: radarr | sonarr | lidarr | readarr | whisparr (version 2, like Sonarr) | whisparr3 (like Radarr)
 pub struct App {
     pub name: str
     pub kind: str
@@ -34,12 +38,25 @@ pub struct App {
     pub hours: str = ""
     pub only_tags: Vec<str> = []
     pub skip_tags: Vec<str> = []
+    /// Check the certificate of an https:// address.
+    pub verify_tls: bool = true
 }
 
 pub struct ServerRules {
     pub bind: str = "127.0.0.1"
     pub port: u64 = 8877
     pub token_file: str = ""
+    /// Argon2id hash of the sign-in password. While the file is missing, the page offers to choose one.
+    pub password_file: str = ""
+    /// Sign-in by a reverse proxy: the header that names the user, honoured only from these addresses or CIDR ranges.
+    pub proxy_header: str = ""
+    pub trusted_proxies: Vec<str> = []
+    /// Read-only key for `/api/v1/widget` and `/metrics`.
+    pub api_key_file: str = ""
+    /// `/hemoscout` when a proxy serves the page under a path; empty otherwise.
+    pub url_base: str = ""
+    /// Let the page edit app and notification settings. Never housekeeping, commands or server access.
+    pub web_settings: bool = false
     pub hosts: Vec<str> = []
     pub secure: bool = false
     /// `IFACE/PREFIX`: no token, for this private network only.
@@ -48,6 +65,14 @@ pub struct ServerRules {
     pub tailnet: str = ""
     pub tailnet_name: str = ""
     pub tailnet_devices: str = ""
+}
+
+/// Where messages go. kind: discord | ntfy | json. The address is a secret, so it lives in its own file.
+pub struct Notify {
+    pub kind: str = ""
+    pub url_file: str = ""
+    /// Any of: problem review import
+    pub on: Vec<str> = []
 }
 
 /// A setting of a `[tidy NAME]` section, checked by the job that owns it.
@@ -62,6 +87,7 @@ pub struct Rules {
     pub server: ServerRules = ServerRules {}
     pub apps: Vec<App> = []
     pub tidy: Vec<Entry> = []
+    pub notify: Notify = Notify {}
 }
 
 /// A stored event.

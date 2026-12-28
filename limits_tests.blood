@@ -1,0 +1,48 @@
+/// The settings added for 1.0: every one is checked before anything runs.
+namespace hemoscout
+
+const APP_LINES: str = "[app a]\nurl = http://radarr:7878\nkey_file = /k\n"
+
+priv fn refused(text: str) -> bool { (try parse_rules(text)).is_err() }
+
+test "every app kind parses and unknown ones do not" {
+    for kind in words(APP_KINDS) { assert parse_rules("${APP_LINES}type = $kind")?.apps[0].kind == kind }
+    assert refused("${APP_LINES}type = plex")
+}
+
+test "addresses carry no user, query or quote" {
+    let head = "[app a]\ntype = radarr\nkey_file = /k\nurl = "
+    assert parse_rules("${head}https://media.example/radarr/")?.apps[0].url == "https://media.example/radarr"
+    for bad in ["ftp://x", "http://me:pw@x", "http://x/?a=1", "http://x/\"y"] { assert refused("$head$bad") }
+}
+
+test "only shows, artists and authors can be grouped" {
+    assert parse_rules("${APP_LINES}type = sonarr\nmissing_group = yes")?.apps[0].missing.group
+    assert refused("${APP_LINES}type = radarr\nmissing_group = yes")
+    assert refused("${APP_LINES}type = sonarr\nupgrade_group = yes")
+    assert refused("${APP_LINES}type = lidarr\nupgrade = yes")
+}
+
+test "a pass can skip its own tags" {
+    let a = parse_rules("${APP_LINES}type = sonarr\nskip_tags = x\ncutoff_skip_tags = Anime, kids")?.apps[0].clone()
+    assert a.cutoff.skip_tags == ["anime", "kids"]
+    assert a.missing.skip_tags.is_empty()
+}
+
+test "a proxy header is never trusted without its proxies" {
+    assert refused("[server]\nproxy_header = Remote-User")
+    assert refused("[server]\ntrusted_proxies = 10.0.0.2")
+    assert parse_rules("[server]\nproxy_header = Remote-User\ntrusted_proxies = 10.0.0.2")?.server.proxy_header == "remote-user"
+}
+
+test "a base path is plain" {
+    assert parse_rules("[server]\nurl_base = /apps/hemoscout")?.server.url_base == "/apps/hemoscout"
+    for bad in ["/", "x", "/x/", "//x", "/x y", "/<b>"] { assert refused("[server]\nurl_base = $bad") }
+}
+
+test "messages need a kind, an address file and a reason" {
+    assert parse_rules("[notify]\nkind = ntfy\nurl_file = /u\non = problem import")?.notify.on.len() == 2
+    assert refused("[notify]\nkind = ntfy\nurl_file = /u")
+    assert refused("[notify]\nkind = pager\nurl_file = /u\non = problem")
+    assert refused("[notify]\nkind = json\nurl_file = /u\non = everything")
+}

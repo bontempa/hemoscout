@@ -2,6 +2,9 @@
 namespace hemoscout
 
 const TIDY_JOBS: str = "queue health lists"
+const APP_KINDS: str = "radarr sonarr lidarr readarr whisparr whisparr3"
+const NOTIFY_KINDS: str = "discord ntfy json"
+const NOTIFY_EVENTS: str = "problem review import"
 
 priv fn words(text: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -73,18 +76,22 @@ priv fn pass_setting(mut p: Pass, key: str, v: str, n: u64, upgrade: bool) -> bo
     else if key == "_batch" { p.batch = whole(v, n, 1, if upgrade { 5 } else { 250 })? }
     else if key == "_per_hour" { p.cap = whole(v, n, 0, 10000)? }
     else if key == "_days" { p.cooldown_days = whole(v, n, if upgrade { 7 } else { 0 }, 3650)? }
+    else if key == "_group" && !upgrade { p.group = yes_no(v, n)? }
+    else if key == "_skip_tags" { p.skip_tags = words(std.text.lower(v)) }
     else { return false }
     true
 }
 
 priv fn app_setting(mut a: App, k: str, v: str, n: u64) fails { Usage } {
     if k == "type" {
-        if v != "radarr" && v != "sonarr" { fail bad_line(n, "type is radarr or sonarr") }
+        if !words(APP_KINDS).contains(v) { fail bad_line(n, "type is one of: $APP_KINDS") }
         a.kind = v.clone()
     } else if k == "url" {
-        if !v.starts_with("http://") { fail bad_line(n, "url starts with http://") }
+        if !v.starts_with("http://") && !v.starts_with("https://") { fail bad_line(n, "url starts with http:// or https://") }
+        if v.contains("@") || v.contains("?") || v.contains(" ") || v.contains("\"") { fail bad_line(n, "url is only scheme, host, port and path") }
         a.url = if v.ends_with("/") { v[0..v.len() - 1].clone() } else { v.clone() }
     } else if k == "key_file" { a.key_file = v.clone() }
+    else if k == "verify_tls" { a.verify_tls = yes_no(v, n)? }
     else if k == "live" { a.live = yes_no(v, n)? }
     else if k == "every_minutes" { a.every_minutes = whole(v, n, 1, 525600)? }
     else if k == "grace_hours" { a.grace_hours = whole(v, n, 0, 8760)? }
@@ -112,6 +119,27 @@ priv fn app_setting(mut a: App, k: str, v: str, n: u64) fails { Usage } {
     else { fail bad_line(n, "unknown setting $k") }
 }
 
+/// A path such as /hemoscout: no trailing slash and nothing a page or header could misread.
+priv fn valid_base(v: str) -> bool {
+    if v.len() < 2 || v.len() > 64 || !v.starts_with("/") || v.ends_with("/") || v.contains("//") { return false }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '/') { return false }
+    }
+    true
+}
+
+priv fn notify_setting(mut s: Notify, k: str, v: str, n: u64) fails { Usage } {
+    if k == "kind" {
+        if !words(NOTIFY_KINDS).contains(v) { fail bad_line(n, "kind is one of: $NOTIFY_KINDS") }
+        s.kind = v.clone()
+    } else if k == "url_file" { s.url_file = v.clone() }
+    else if k == "on" {
+        for w in words(v) { if !words(NOTIFY_EVENTS).contains(w) { fail bad_line(n, "on takes any of: $NOTIFY_EVENTS") } }
+        s.on = words(v)
+    } else { fail bad_line(n, "unknown setting $k") }
+}
+
 priv fn server_setting(mut s: ServerRules, k: str, v: str, n: u64) fails { Usage } {
     if k == "bind" { s.bind = v.clone() }
     else if k == "port" { s.port = whole(v, n, 1, 65535)? }
@@ -119,6 +147,18 @@ priv fn server_setting(mut s: ServerRules, k: str, v: str, n: u64) fails { Usage
     else if k == "allow_hosts" { s.hosts = words(std.text.lower(v)) }
     else if k == "secure_cookie" { s.secure = yes_no(v, n)? }
     else if k == "passwordless_lan" { s.lan = v.clone() }
+    else if k == "password_file" { s.password_file = v.clone() }
+    else if k == "proxy_header" {
+        if !valid_app_name(std.text.lower(v)) { fail bad_line(n, "expected a header name such as Remote-User") }
+        s.proxy_header = std.text.lower(v)
+    }
+    else if k == "trusted_proxies" { s.trusted_proxies = words(v) }
+    else if k == "api_key_file" { s.api_key_file = v.clone() }
+    else if k == "url_base" {
+        if !valid_base(v) { fail bad_line(n, "url_base looks like /hemoscout") }
+        s.url_base = v.clone()
+    }
+    else if k == "web_settings" { s.web_settings = yes_no(v, n)? }
     else if k == "tailscale_bind" { s.tailnet = v.clone() }
     else if k == "tailscale_name" { s.tailnet_name = std.text.lower(v) }
     else if k == "tailscale_devices" {
@@ -153,7 +193,7 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
             } else if section.starts_with("tidy ") {
                 if !words(TIDY_JOBS).contains(section[5..].trim().clone()) { fail bad_line(n, "unknown tidy job") }
                 r.tidy.push(Entry { section: section[5..].trim().clone(), key: "", value: "", line: n })
-            } else if section != "server" { fail bad_line(n, "unknown section") }
+            } else if section != "server" && section != "notify" { fail bad_line(n, "unknown section") }
             continue
         }
         let i = line.find("=") ?? fail bad_line(n, "expected key = value")
@@ -164,6 +204,7 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
         if seen.contains("$section=$k") { fail bad_line(n, "duplicate $k") }
         seen.push("$section=$k")
         if section == "server" { server_setting(mut r.server, k, v, n)? }
+        else if section == "notify" { notify_setting(mut r.notify, k, v, n)? }
         else if section.starts_with("app ") {
             let j = r.apps.len() - 1
             app_setting(mut r.apps[j], k, v, n)?
@@ -173,7 +214,11 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
         if !a.outcomes && (a.adaptive || !a.library_root.is_empty()) { fail bad_line(a.line, "adaptive and library_root need outcomes") }
         if !a.arr_root.is_empty() && a.library_root.is_empty() { fail bad_line(a.line, "arr_root needs library_root") }
         if a.kind.is_empty() || a.url.is_empty() || a.key_file.is_empty() { fail bad_line(a.line, "an app needs type, url and key_file") }
+        if (a.missing.group || a.cutoff.group) && (a.kind == "radarr" || a.kind == "whisparr3") { fail bad_line(a.line, "movies have no season, artist or author to group by") }
+        if (a.kind != "radarr" && a.kind != "sonarr") && (a.upgrade.on || a.adaptive || !a.library_root.is_empty()) { fail bad_line(a.line, "upgrade, adaptive and library_root are for radarr and sonarr") }
     }
+    if seen.contains("[notify") && (r.notify.kind.is_empty() || r.notify.url_file.is_empty() || r.notify.on.is_empty()) { fail Usage { message: "[notify] needs kind, url_file and on" } }
+    if r.server.proxy_header.is_empty() != r.server.trusted_proxies.is_empty() { fail Usage { message: "proxy_header and trusted_proxies go together" } }
     r
 }
 
