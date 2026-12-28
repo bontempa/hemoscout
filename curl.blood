@@ -9,21 +9,26 @@ priv fn curl_value(name: str, value: str) -> str fails { Problem } {
     let out = "$name = \""
     for i in 0..value.len() {
         let c = value.byte(i)
+        if c == 10 && name == "data-raw" { continue }
         if c < 32 || c == 127 { fail Problem { message: "unexpected character in a request" } }
     }
-    out.push(value.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push(value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n"))
     out.push("\"\n")
     out
 }
 
-/// A JSON request, or a GET when the body is empty and the method says so. Redirects are not followed.
+/// Request bodies default to JSON. Redirects are not followed.
 priv fn curl_call(method: str, url: str, headers: Vec<str>, body: str, seconds: u64, verify: bool) -> str needs { std.sys.Process, std.sys.Clock } fails { Problem } {
     if !url.starts_with("https://") && !url.starts_with("http://") { fail Problem { message: "bad address" } }
     let config = curl_value("url", url)?
     config.push(curl_value("request", method)?)
-    for h in headers { config.push(curl_value("header", h)?) }
+    let typed = false
+    for h in headers {
+        if std.text.lower(h).starts_with("content-type:") { typed = true }
+        config.push(curl_value("header", h)?)
+    }
     if !body.is_empty() {
-        config.push(curl_value("header", "Content-Type: application/json")?)
+        if !typed { config.push(curl_value("header", "Content-Type: application/json")?) }
         config.push(curl_value("data-raw", body)?)
     }
     let cmd = std.sys.command("curl")
