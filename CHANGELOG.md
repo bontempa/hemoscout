@@ -6,4 +6,5 @@
 - Schedule missing and cutoff searches for Lidarr, Readarr and both Whisparr versions. Group by season, artist or author and exclude tags per pass.
 - Use Docker service names and HTTPS for app connections.
 - Set up notifications, a read-only widget key, Prometheus metrics and proxy sign-in.
+- Sign-in, settings and the web server were tested against common attacks before this release. hemoscout has not had an independent security audit, so keep it on your own network or behind HTTPS.
 - Keep existing token or private network access. Back up settings and state together before upgrading. If you still use JSON history, follow the migration guide first.

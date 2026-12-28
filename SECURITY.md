@@ -4,4 +4,4 @@ Use [GitHub’s private vulnerability report form](https://github.com/bontempa/h
 
 Include the affected version, install method, access mode and steps to reproduce with fictional data. Describe the impact. Rotate any exposed credentials immediately.
 
-Keep setup private and use HTTPS for remote access. Treat the settings volume and backups as secrets. Media apps require usable API keys, so their key files aren’t password hashes. The [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.25) flag the toolchain’s cryptographic code as unaudited. Don’t expose the service directly to the internet.
+hemoscout has not had an independent security audit. Keep setup private and use HTTPS for remote access. Treat the settings volume and backups as secrets. Media apps require usable API keys, so their key files aren’t password hashes. The [Blood release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.25) flag the toolchain’s cryptographic code as unaudited. Don’t expose the service directly to the internet.
