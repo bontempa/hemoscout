@@ -2,6 +2,8 @@
 
 The Overview, `GET /api/overview` and `status --json` include `coverage` and `results` per app. Existing status files without these fields are readable. A skipped cycle is not an empty backlog. No history, candidate list or file is fetched by the dashboard.
 
+Coverage describes the backlog. Import outcomes, adaptive ordering and searches above cutoff apply only to Radarr and Sonarr. The stock Docker image does not include `ffprobe`. Without a probe, an import can appear in history but won’t count as verified in the widget or trigger a verified-import message.
+
 ## Reading a run
 
 - **Inspected** counts distinct candidates considered this run, even if a rule stopped them. Wanted totals come from Arr, not the length of a sample. Uninspected rows, including rows filtered before consideration, remain unevaluated. Radarr upgrades count eligible library candidates before the final cutoff and tag checks. Sonarr upgrades count monitored **series** visited in the rotation; cooldowns are per episode. A pass not run has no coverage row.
