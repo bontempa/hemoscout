@@ -40,7 +40,7 @@ priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut s
     if head.starts_with("HEAD ") { return .Some(Reply { status: "405 Method Not Allowed", body: "" }) }
     let reply = try {
         let req = parse_peer(head, s.host, s.rules.server.hosts, open_hosts(s.rules.server, channel),proxy,address)?
-        req.near = near
+        req.near = near && !req.relayed
         let base = s.rules.server.url_base.clone()
         let path = req.path.split("?")[0].clone()
         if !base.is_empty() && path != "/health" {

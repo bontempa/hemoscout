@@ -144,7 +144,7 @@ priv fn sign_in(mut s: Server, mut pool: Helpers, token: u64, path: str, req: Re
     let setup = path == "/setup"
     let change = path == "/api/settings/password"
     if setup && (!s.phc.is_empty() || s.rules.server.password_file.is_empty()) { return refuse(404,"not found") }
-    if setup && !req.near { return refuse(403,"Choose the first password from your own network or an SSH tunnel.") }
+    if setup && !req.near { return refuse(403,"Choose the first password from your own network, by opening the server's address directly and not through a proxy.") }
     if change && s.phc.is_empty() { return refuse(404,"no password configured") }
     if blocked(mut s,pool,req.address,now) { return refuse(429,"Too many attempts. Try again in 15 minutes.") }
     let v = form(body)?

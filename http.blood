@@ -9,6 +9,8 @@ pub struct Request {
     pub proxy: bool = false
     /// The peer has a private address: the only kind that may choose the first password.
     pub near: bool = false
+    /// Some proxy passed this on, so the peer address says nothing about the visitor.
+    pub relayed: bool = false
     pub origin: bool = false
     pub api_key: str = ""
     pub bearer: str = ""
@@ -102,6 +104,7 @@ priv fn parse_peer(head: str, own: str, allowed: Vec<str>, open: Vec<str>, proxy
             let list = value.split(",")
             if (try std.sys.SocketAddr.parse_ip(list[list.len()-1].trim(),1)) is .Ok(ip) { req.address = ip.text() }
         }
+        if key == "forwarded" || key == "via" || key == "x-real-ip" || key == "cf-connecting-ip" || key.starts_with("x-forwarded-") { req.relayed = true }
         if key == "x-api-key" { req.api_key = value.clone() }
         if key == "host" { host = std.text.lower(value) }
         else if key == "transfer-encoding" { fail bad }

@@ -4,7 +4,7 @@ Run one scheduler per state directory. Use local storage that supports locking a
 
 ## Docker Compose
 
-Use [compose.yaml](../compose.yaml) and run `docker compose up -d hemoscout`. Open `http://YOUR-SERVER:8877` and set a password of at least 10 characters straight away. Until you do, anyone on your network can. Setup refuses visitors from public addresses.
+Use [compose.yaml](../compose.yaml) and run `docker compose up -d hemoscout`. Open `http://YOUR-SERVER:8877` and set a password of at least 10 characters straight away. Until you do, anyone on your network can. Setup refuses visitors from public addresses and anything a reverse proxy passes on, so do this step at the server's own address. Some Docker setups, such as rootless Docker or IPv6 through its built-in proxy, hide the visitor's address: on a server that faces the internet, use the tunnel below.
 
 On a server that faces the internet, publish the port on loopback only (`127.0.0.1:8877:8877`) and open a tunnel from your computer, replacing the example SSH destination:
 

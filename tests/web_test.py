@@ -517,6 +517,9 @@ class Web(Case):
             self.request(OV, 401, auth=False)
             self.post_json("/setup", {"password": "short"}, 400)
             self.post_json("/setup", {"password": words[0]}, 403, origin=False)
+            for relay in ("X-Forwarded-For: 203.0.113.9", "X-Real-IP: 203.0.113.9", "Forwarded: for=203.0.113.9",
+                          "X-Forwarded-Proto: https", "Via: 1.1 proxy", "CF-Connecting-IP: 203.0.113.9"):
+                self.post_json("/setup", {"password": words[0]}, 403, [relay])
             barrier = threading.Barrier(2)
 
             def attempt(pw):
