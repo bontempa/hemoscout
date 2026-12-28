@@ -4,7 +4,7 @@ For read-only monitoring, create a key under **Settings** and copy it when shown
 
 ## Homepage
 
-On a shared Docker network, add this [custom API widget](https://gethomepage.dev/widgets/services/customapi/) to `services.yaml`. Set `HOMEPAGE_VAR_HEMOSCOUT_KEY` on Homepage. Add `hemoscout` to `HEMOSCOUT_HOSTS` on hemoscout, as in the supplied Compose file.
+On a shared Docker network, add this [custom API widget](https://gethomepage.dev/widgets/services/customapi/) to `services.yaml`. Set `HOMEPAGE_VAR_HEMOSCOUT_KEY` on Homepage.
 
 ```yaml
 - Media:
@@ -26,7 +26,7 @@ On a shared Docker network, add this [custom API widget](https://gethomepage.dev
               format: number
 ```
 
-Widget fields: `status` (`ok`, `paused` or `problem`), `apps`, `missing`, `cutoff`, `searched_today`, `searched_hour`, `found_week`, `waiting`, `next_run` (Unix seconds) and `version`. `found_week` counts [verified imports](outcomes.md), not grabs.
+Widget fields: `status` (`ok`, `paused` or `problem`), `apps`, `missing`, `cutoff`, `searched_today`, `searched_hour`, `found_week`, `waiting`, `next_run` (Unix seconds) and `version`. `found_week` counts searches of the last seven days whose download was [imported](outcomes.md), not grabs.
 
 ## Prometheus
 

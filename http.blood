@@ -7,6 +7,8 @@ pub struct Request {
     pub length: u64 = 0
     pub address: str = ""
     pub proxy: bool = false
+    /// The peer has a private address: the only kind that may choose the first password.
+    pub near: bool = false
     pub origin: bool = false
     pub api_key: str = ""
     pub bearer: str = ""
@@ -38,6 +40,15 @@ priv fn refuse(code: u64, text: str) -> Reply {
     Reply { status, body: "{\"error\":${std.json.encode(text)}}" }
 }
 
+/// Names no public DNS server answers for, so a hostile site cannot rebind one to this server.
+priv fn private_name(name: str) -> bool {
+    for i in 0..name.len() { if !alnum(name.byte(i),false) && name.byte(i) != '-' && name.byte(i) != '_' && name.byte(i) != '.' { return false } }
+    if name.starts_with(".") || name.ends_with(".") { return false }
+    if !name.contains(".") { return true }
+    for end in [".local",".lan",".home",".internal",".home.arpa"] { if name.ends_with(end) { return true } }
+    false
+}
+
 priv fn host_allowed(host: str, own: str, allowed: Vec<str>) -> bool {
     let bracket = host.starts_with("[")
     let end = if bracket { host.find("]") ?? 0 } else { host.find(":") ?? host.len() }
@@ -51,7 +62,7 @@ priv fn host_allowed(host: str, own: str, allowed: Vec<str>) -> bool {
     }
     if name.is_empty() || name.contains("/") || name.contains("@") || name.contains(" ") || name.contains("\t") { return false }
     if bracket { return name.contains(":") && (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok() }
-    name == "localhost" || name == std.text.lower(own) || allowed.contains(name) || (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok()
+    name == "localhost" || name == std.text.lower(own) || allowed.contains(name) || private_name(name) || (try std.sys.SocketAddr.parse_ip(name, 1)).is_ok()
 }
 
 priv fn parse_request(head: str, own: str, allowed: Vec<str>, open: Vec<str>) -> Request fails { Problem } {
@@ -111,7 +122,7 @@ priv fn parse_peer(head: str, own: str, allowed: Vec<str>, open: Vec<str>, proxy
         seen.push(key)
     }
     if open.is_empty() {
-        if !host_allowed(host, own, allowed) { fail denied }
+        if !host_allowed(host, own, allowed) { fail Problem { code: 403, message: "This host name is not allowed. Open the page by IP address, or add the name to HEMOSCOUT_HOSTS or allow_hosts." } }
     } else {
         if !open.contains(host) || ((req.post || seen.contains("origin")) && origin != "http://$host") { fail denied }
         if seen.contains("forwarded") || seen.contains("x-real-ip") { fail denied }

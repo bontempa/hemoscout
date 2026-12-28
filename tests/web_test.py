@@ -725,14 +725,14 @@ class Web(Case):
                 self.request(OV, 401, auth=False)
                 self.request("/health", auth=False)
 
-    def test_widget_verified_imports_and_preview_counts(self):
+    def test_widget_imports_and_preview_counts(self):
         self.r.data["wanted/missing"] = [movie(1)]
         with self.serving():
             rows = [dict(at=now()-age, kind="missing", item=i, imported=True, audio={"tracks": tracks})
                     for i, (age, tracks) in enumerate(((1, ["en"]), (604801, ["en"]), (1, [])))]
             (self.state / "outcomes-radarr.json").write_text(json.dumps(rows))
             data = self.get("/api/v1/widget")
-            self.assertEqual((data["found_week"], data["searched_hour"]), (1, 1))
+            self.assertEqual((data["found_week"], data["searched_hour"]), (2, 1))
             self.request(APP + "pause", 204, "POST", body=b"{}")
             paused = self.get("/api/v1/widget")
             self.assertEqual((paused["status"], paused["next_run"]), ("paused", 0))

@@ -7,14 +7,14 @@
   <Privileged>false</Privileged>
   <Support>https://github.com/bontempa/hemoscout/issues</Support>
   <Project>https://github.com/bontempa/hemoscout</Project>
-  <Overview>Schedule limited searches for missing media and upgrades. Restrict access before first start, then open the WebUI to set a password. New apps start in preview.</Overview>
+  <Overview>Schedule limited searches for missing media and upgrades. Open the WebUI after the first start to set a password. New apps start in preview.</Overview>
   <Category>MediaApp:Other</Category>
   <WebUI>http://[IP]:[PORT:8877]/</WebUI>
-  <Icon>https://raw.githubusercontent.com/bontempa/hemoscout/main/docs/logo.svg</Icon>
+  <Icon>https://raw.githubusercontent.com/bontempa/hemoscout/main/docs/logo.png</Icon>
   <Config Name="WebUI" Target="8877" Default="8877" Mode="tcp" Description="Restrict to trusted clients." Type="Port" Display="always" Required="true" Mask="false">8877</Config>
   <Config Name="App data" Target="/config" Default="/mnt/user/appdata/hemoscout" Mode="rw" Description="Private settings, keys and search history. Use a dedicated directory." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/hemoscout</Config>
   <Config Name="User ID" Target="PUID" Default="99" Mode="" Description="Owner of app data." Type="Variable" Display="always" Required="true" Mask="false">99</Config>
   <Config Name="Group ID" Target="PGID" Default="100" Mode="" Description="Group for app data." Type="Variable" Display="always" Required="true" Mask="false">100</Config>
   <Config Name="Time zone" Target="TZ" Default="UTC" Mode="" Description="Time zone for search hours." Type="Variable" Display="always" Required="true" Mask="false">UTC</Config>
-  <Config Name="Extra hostnames" Target="HEMOSCOUT_HOSTS" Default="hemoscout" Mode="" Description="Comma-separated names without ports." Type="Variable" Display="advanced" Required="false" Mask="false">hemoscout</Config>
+  <Config Name="Extra hostnames" Target="HEMOSCOUT_HOSTS" Default="" Mode="" Description="Public host names used to open the page, separated by commas." Type="Variable" Display="advanced" Required="false" Mask="false"></Config>
 </Container>

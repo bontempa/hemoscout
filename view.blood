@@ -216,7 +216,7 @@ priv fn summary_reply(s: Server, now: u64, metrics: bool) -> Reply needs { std.s
         w.waiting += std.num.min(a.waiting,std.u64.MAX - w.waiting)
         if !metrics {
             let rows = std.json.decode<Vec<Attempt>>(web_file("$dir/outcomes-$name.json","[]")?) ?? fail Problem { message: "invalid outcomes" }
-            for row in rows { if row.imported && !row.audio.tracks.is_empty() && recent(row.at,now,604800) { w.found_week += 1 } }
+            for row in rows { if row.imported && recent(row.at,now,604800) { w.found_week += 1 } }
         }
         gauge(mut groups[0],"app_up",name,if up { 1 } else { 0 })
         gauge(mut groups[1],"missing_items",name,a.missing)

@@ -1,6 +1,6 @@
 # <img src="docs/logo.svg" width="42" alt=""> hemoscout
 
-hemoscout asks your media apps to search for missing releases and upgrades, a few at a time.
+**Fill the gaps in your Radarr, Sonarr, Lidarr, Readarr and Whisparr libraries, a few searches at a time, without using up your indexer limits.**
 
 [![CI](https://github.com/bontempa/hemoscout/actions/workflows/ci.yml/badge.svg)](https://github.com/bontempa/hemoscout/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bontempa/hemoscout)](https://github.com/bontempa/hemoscout/releases)
@@ -22,10 +22,9 @@ services:
   hemoscout:
     image: ghcr.io/bontempa/hemoscout:1
     ports:
-      - "127.0.0.1:8877:8877"
+      - "8877:8877"
     environment:
-      TZ: UTC
-      HEMOSCOUT_HOSTS: hemoscout
+      TZ: Etc/UTC
     volumes:
       - ./config:/config
     read_only: true
@@ -36,7 +35,7 @@ services:
     restart: unless-stopped
 ```
 
-Run `docker compose up -d hemoscout`. Open [the page](http://127.0.0.1:8877/) on the Docker host and choose a password. **Keep setup private:** whoever reaches the page first can set it. For a remote server, use [a tunnel or private proxy](docs/install.md).
+Run `docker compose up -d hemoscout`, open `http://YOUR-SERVER:8877` and choose a password straight away. The first password can only be chosen from a private network address, but anyone on that network could get there before you.
 
 1. Choose **Add your first app**. Enter its address and API key from **Settings → General** in the media app.
 2. On a shared Docker network use `http://radarr:7878`, not `localhost`. Test the connection and save in **Preview only**.
@@ -44,9 +43,11 @@ Run `docker compose up -d hemoscout`. Open [the page](http://127.0.0.1:8877/) on
 
 ## What you get
 
+- One small program: a 35 MB image that used about 9 MB of memory with six apps connected. No telemetry, no accounts, no database server.
 - Missing and below-cutoff searches for Radarr, Sonarr, Lidarr, Readarr and Whisparr v2 and v3. Search individual items or group by season, artist or author where supported.
 - Optional searches above cutoff and import tracking for Radarr and Sonarr. File verification needs a separate `ffprobe` installation.
-- A waiting list with reasons, activity history, notifications and a read-only dashboard key.
+- A waiting list that says why each item waits, a history of every search, and messages through Discord, ntfy or a webhook.
+- A [Homepage](https://gethomepage.dev/) widget, Prometheus metrics, sign-in through your reverse proxy and sub-path support.
 - Optional queue, health and import-list jobs, configured separately in a file.
 
 ![App settings with example values](docs/settings.png)

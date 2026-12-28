@@ -9,8 +9,8 @@ test "Host requires one exact authority" {
     let get = "GET / HTTP/1.1"
     assert check_head(get) == 403
     assert check_head("$get\r\nHost: localhost\r\nHost: localhost") == 403
-    for host in ["localhost:9121","127.0.0.1","machine","PANEL.EXAMPLE:443","[::1]:80"] { assert check_head("$get\r\nHost: $host") == 200 }
-    for host in ["localhost:","[bad]","[::1]x","localhost:65536","foreign.example","localhost@external"] { assert check_head("$get\r\nHost: $host") == 403 }
+    for host in ["localhost:9121","127.0.0.1","machine","PANEL.EXAMPLE:443","mynas:8877","nas.local","nas.home.arpa","[::1]:80"] { assert check_head("$get\r\nHost: $host") == 200 }
+    for host in ["localhost:","[bad]","[::1]x","localhost:65536","foreign.example","nas.local.example","a..b.example",".local","nas.","<b>","localhost@external"] { assert check_head("$get\r\nHost: $host") == 403 }
 }
 test "post requires matching origin, marker and json" {
     let post = "POST /login HTTP/1.1\r\nHost: localhost:9121"

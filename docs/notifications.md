@@ -17,9 +17,9 @@ on = problem review import
 
 - **problem**: after two consecutive failed live search cycles for an app, then once on recovery. A skipped cycle does not count. A live `tidy health` warning or failure alerts on the first affected run, once per app until clear. `check` also reports live scheduled jobs it detects as unfinished after ten minutes. Repeated checks do not count as new search attempts.
 - **review**: when a live `tidy queue` job finds new pending downloads that need a decision. No hook is required. The message lists the app, queue ID and title. The same download does not alert again while it remains on the list.
-- **import**: when a live search first has a [verified outcome](outcomes.md). This requires Radarr or Sonarr, outcomes enabled, `library_root` configured and a successful `ffprobe` check. A grab, queue completion or import history entry alone is not enough. Messages identify the app, movie or episode ID and search type, not a file path.
+- **import**: when Radarr or Sonarr records the import of a download that followed a live search. This needs `outcomes = yes`, the default. The message shows the title and the search type. Searches of a whole season, artist or author are not matched to imports.
 
-Automatic messages require `live = yes` on the relevant app or tidy job. Dry runs send nothing. Keep the state directory across restarts: `notify.json` remembers failure streaks, open problems and review fingerprints. Verified imports are tracked with the app's saved outcomes.
+Automatic messages require `live = yes` on the relevant app or tidy job. Dry runs send nothing. Keep the state directory across restarts: `notify.json` remembers failure streaks, open problems and review fingerprints. Announced imports are tracked with the app's saved outcomes.
 
 ## Delivery
 

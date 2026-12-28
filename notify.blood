@@ -145,20 +145,24 @@ priv fn notify_reviews(r: Rules, dir: str, rows: Vec<ReviewItem>, active: Vec<st
     notify_event(r, dir, "review", "Downloads need review", lines)
 }
 
-/// Compare the previous durable snapshot before finish_observations replaces it.
-priv fn notify_imports(r: Rules, c: Cycle, a: App) -> Vec<str> needs { std.sys.Fs } {
+/// Compare the previous durable snapshot before finish_observations replaces it. The app's own import
+/// record is enough here; probing files is optional and most installations have no media mount.
+priv fn notify_imports(r: Rules, c: Cycle, a: App) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let lines: Vec<str> = []
     if !r.notify.on.contains("import") || !c.obs.writable || !c.obs.changed { return lines }
     let raw = web_file("${c.dir}/outcomes-${a.name}.json", "[]") ?? return lines
     let old = std.json.decode<Vec<Attempt>>(raw) ?? return lines
     let known = Set.new<str>()
-    for row in old {
-        if !row.audio.tracks.is_empty() { known.insert("${row.at}:${row.kind}:${row.item}") }
+    for row in old { if row.imported { known.insert("${row.at}:${row.kind}:${row.item}") } }
+    let fresh: Vec<Attempt> = []
+    for row in c.obs.rows { if row.imported && !known.contains("${row.at}:${row.kind}:${row.item}") { fresh.push(row.clone()) } }
+    if fresh.is_empty() { return lines }
+    let titles = Map.new<u64, str>()
+    for line in (store_read(c.dir, "events") ?? "").split("\n") {
+        if line.is_empty() { continue }
+        let e = std.json.decode<Event>(line) ?? continue
+        if e.app == a.name && e.action == "searched" && !e.label.is_empty() { titles.insert(e.item, e.label.clone()) }
     }
-    for row in c.obs.rows {
-        if !row.imported || row.audio.tracks.is_empty() || known.contains("${row.at}:${row.kind}:${row.item}") { continue }
-        let what = if a.kind == "sonarr" { "episode" } else { "movie" }
-        lines.push("${a.name}: $what #${row.item} (${row.kind})")
-    }
+    for row in fresh { lines.push("${a.name}: ${titles.get_cloned(row.item) ?? "#${row.item}"} (${row.kind})") }
     lines
 }

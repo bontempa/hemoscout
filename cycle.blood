@@ -292,7 +292,7 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, 
     }
     let imports = notify_imports(r, c, a)
     finish_observations(mut c, a)
-    if c.status.results.note != "Cannot save outcomes" { notify_event(r, c.dir, "import", "Verified imports", imports) }
+    if c.status.results.note != "Cannot save outcomes" { notify_event(r, c.dir, "import", "Found and imported", imports) }
     let now = now_seconds()
     c.status.checked = now
     for s in c.book.latest.values_view() { count_search(mut c.status, s, now) }

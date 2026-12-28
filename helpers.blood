@@ -80,7 +80,7 @@ priv fn reap_helpers(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers,
             let h = move worker
             if h.token == 0 {
                 let ok = exit == .Code(0)
-                s.probe = TestResult { ok, message: if ok { std.text.from_utf8_lossy(h.out.view_of()) } else { "Connection failed. Check the address, credentials and service type." } }
+                s.probe = TestResult { ok, message: if h.out.len() > 0 { std.text.from_utf8_lossy(h.out.view_of()) } else { "The test did not finish. Try again." } }
             } else {
                 let reply = finish_login(mut s,h,exit) catch { Problem { message, code } => refuse(code,message) }
                 for j in 0..clients.len() {
@@ -112,18 +112,31 @@ priv fn test_child(dir: str) -> u8 needs { Lan, std.sys.Fs, std.sys.Net, std.sys
         let path = "$dir/.probe-${random_hex()?}"
         save_private(path,p.url,1,0)?
         defer remove_probe(path)
-        notify_test(Rules { notify: Notify { kind: p.kind.clone(), url_file: path.clone(), on: ["problem"] } })?
+        notify_test(Rules { notify: Notify { kind: p.kind.clone(), url_file: path.clone(), on: ["problem"] } }) catch { Problem { message, .. } => { emit("Not sent: ${probe_reason(message)}"); return 1 } }
         emit("Test message sent.")
     } else {
         let files: Vec<std.os.Fd> = []
         defer close_files(move files)
         let path = pin(mut files,dir,p.key)?
         let a = App { name: "test", kind: p.kind.clone(), url: p.url.clone(), key_file: path, verify_tls: p.verify }
-        let result = app_check(a)?
+        let result = app_check(a) catch { Problem { message, .. } => { emit("Cannot connect: ${probe_reason(message)}"); return 1 } }
         if result.contains(p.key) || result.len() > 96 { return 1 }
         emit("$result answered")
     }
     0
+}
+
+/// Our own fixed reasons, with the next thing to try. Never the other server's text.
+priv fn probe_reason(message: str) -> str {
+    let why = message.replace("notification failed: ","").replace("from test","from the app").replace("test took","the app took")
+    let hint = if why == "host name not found" { "Containers find each other by name only on a shared Docker network." }
+        else if why == "connection refused" { "Check the port. Inside a container, localhost is the container itself." }
+        else if why.starts_with("API key refused") { "Copy the key again from Settings → General in the app." }
+        else if why == "HTTP 404" || why.starts_with("not an HTTP") || why == "invalid system status" { "Check the address, including any base path." }
+        else if why.starts_with("certificate") { "Use a trusted certificate, or turn off verification for this app." }
+        else if why.starts_with("app name") || why.starts_with("expected Whisparr") { "Choose the matching app type." }
+        else { "" }
+    if hint.is_empty() { "$why." } else { "$why. $hint" }
 }
 
 priv fn remove_probe(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? return }

@@ -184,20 +184,16 @@ class Notifications(Case):
         self.assertEqual((headers["Title"], headers["Priority"], headers["Tags"]), ("Downloads need review", "3", "eyes"))
         self.assertEqual(body, 'radarr #15: Polar Kite 15\nradarr #16: Étoile "blue" \\n')
 
-    def test_only_first_verified_import(self):
-        self.settings(arr_root="/library", library_root=self.root)
+    def test_each_import_is_announced_once_with_its_title(self):
         self.r.data["wanted/missing"] = [movie(42)]
         self.cli("run", "radarr")
         self.r.data["wanted/missing"] = []
-        self.r.data["history"] = [history(42, "grabbed"), history(42, "downloadFolderImported", importedPath="/library/item.mkv")]
+        self.r.data["history"] = [history(42, "grabbed")]
         self.cli("run", "radarr")
         self.assertFalse(self.receiver.posts)
-        (self.root / "item.mkv").write_bytes(b"fixture")
-        probe = self.root / "ffprobe"
-        streams = [{"codec_type": "video"}, {"codec_type": "audio", "channels": 2}]
-        probe.write_text("#!/bin/sh\necho '" + json.dumps({"streams": streams}) + "'\n")
-        probe.chmod(0o700)
+        self.r.data["history"].append(history(42, "downloadFolderImported", importedPath="/library/item.mkv"))
         for _ in range(2):
             self.cli("run", "radarr")
         msg, = self.messages()
-        self.assertEqual((msg["event"], msg["lines"]), ("import", ["radarr: movie #42 (missing)"]))
+        self.assertEqual((msg["event"], msg["title"]), ("import", "Found and imported"))
+        self.assertEqual(msg["lines"], [f"radarr: {movie(42)['title']} (missing)"])

@@ -259,7 +259,7 @@ function notifyEditor(n){
   const url=field(fields,'url','Webhook or topic URL','','The saved address stays private.','password',n.has_url?'Keep saved address':'Paste address…');
   url.required=!n.has_url;
   add(fields,'h3','Send a message for');
-  const checks=Object.entries({problem:'Problems and recoveries',review:'Downloads awaiting review',import:'Verified imports'}).map(([k,label])=>
+  const checks=Object.entries({problem:'Problems and recoveries',review:'Downloads awaiting review',import:'Imports found by a search'}).map(([k,label])=>
     field(fields,k,label,n.has_url?n.on.includes(k):k==='problem','','checkbox'));
   function submit(check){
     if(!url.reportValidity())return;

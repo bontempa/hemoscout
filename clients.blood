@@ -16,17 +16,20 @@ pub struct Exchange {
     pub sent: u64 = 0
 }
 
+const PRIVATE_NETS: str = "127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10"
+
 pub linear struct WebClient {
     pub fd: std.os.Fd
     pub address: str
     pub proxy: str
+    pub near: bool
     pub channel: u64
     pub token: u64
     pub io: Exchange
 }
 
 /// The reply to a complete request, or none while more bytes are due.
-priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut slot: Option<std.sys.IoChild>, bytes: [u8], channel: u64, token: u64, address: str, proxy: str) -> Option<Reply> needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Lan } {
+priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut slot: Option<std.sys.IoChild>, bytes: [u8], channel: u64, token: u64, address: str, proxy: str, near: bool) -> Option<Reply> needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Lan } {
     let start = find_break(bytes)
     if start == 0 {
         if bytes.len() >= HEAD_LIMIT { return .Some(refuse(431, "headers too large")) }
@@ -37,6 +40,7 @@ priv fn answer(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut s
     if head.starts_with("HEAD ") { return .Some(Reply { status: "405 Method Not Allowed", body: "" }) }
     let reply = try {
         let req = parse_peer(head, s.host, s.rules.server.hosts, open_hosts(s.rules.server, channel),proxy,address)?
+        req.near = near
         let base = s.rules.server.url_base.clone()
         let path = req.path.split("?")[0].clone()
         if !base.is_empty() && path != "/health" {
@@ -83,7 +87,7 @@ priv fn advance(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut 
     }
     let ended = std.sys.Net.recv_upto(c.fd, mut c.io.bytes, HEAD_LIMIT + BODY_LIMIT - c.io.bytes.len())? == 0
     if ended { return expire(mut poll, mut c)? }
-    let reply = answer(mut s, mut poll, mut pool, mut slot, c.io.bytes.view_of(), c.channel, c.token, c.address, c.proxy)
+    let reply = answer(mut s, mut poll, mut pool, mut slot, c.io.bytes.view_of(), c.channel, c.token, c.address, c.proxy, c.near)
     if reply is .Some(r) {
         if r.status == "pending" {
             unregister(mut poll,c.fd.borrow().raw_fd())
@@ -139,7 +143,9 @@ priv fn accept_client(mut poll: std.sys.Poller, listener: std.os.Fd, mut clients
         if Lan.network(raw,std.bytes.of_str(net)) == 1 { proxy = rules.proxy_header.clone(); break }
     }
     let address = "${Lan.peer(raw,0)}:${Lan.peer(raw,1)}"
-    clients.push(WebClient { address, proxy, fd: move fd, token, channel, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
+    let near = false
+    for net in words(PRIVATE_NETS) { if Lan.network(raw,std.bytes.of_str(net)) == 1 { near = true; break } }
+    clients.push(WebClient { address, proxy, near, fd: move fd, token, channel, io: Exchange { until: std.sys.Clock.now() + REQUEST_NS } })
 }
 
 priv fn client_event(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut slot: Option<std.sys.IoChild>, mut clients: Vec<WebClient>, e: std.sys.PollEvent) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Lan } {

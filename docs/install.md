@@ -4,13 +4,15 @@ Run one scheduler per state directory. Use local storage that supports locking a
 
 ## Docker Compose
 
-Use [compose.yaml](../compose.yaml) and run `docker compose up -d hemoscout`. It publishes port 8877 on loopback only. On a remote host, open a tunnel from your computer, replacing the example SSH destination:
+Use [compose.yaml](../compose.yaml) and run `docker compose up -d hemoscout`. Open `http://YOUR-SERVER:8877` and set a password of at least 10 characters straight away. Until you do, anyone on your network can. Setup refuses visitors from public addresses.
+
+On a server that faces the internet, publish the port on loopback only (`127.0.0.1:8877:8877`) and open a tunnel from your computer, replacing the example SSH destination:
 
 ```sh
 ssh -N -L 8877:127.0.0.1:8877 user@server.example.org
 ```
 
-Visit `http://127.0.0.1:8877/` and set a password of at least 10 characters. Other containers on the same network can also reach setup. Only attach trusted services. Use an [HTTPS proxy](reverse-proxy.md) for ongoing remote access.
+Then visit `http://127.0.0.1:8877/`. Use an [HTTPS proxy](reverse-proxy.md) for ongoing remote access.
 
 If the apps run in a separate stack, join their network. Replace `media_default` with its actual Docker network name. Merge the following into the Compose file, keeping the original service settings:
 
@@ -24,18 +26,18 @@ networks:
     name: media_default
 ```
 
-Use service names and **container** ports (for example, `http://sonarr:8989`). To change the browser port, change the host side only, for example `127.0.0.1:9000:8877`.
+Use service names and **container** ports (for example, `http://sonarr:8989`). To change the browser port, change the host side only, for example `9000:8877`.
 
 The Alpine image includes curl, CA certificates and time zone data. Set these environment variables under the service as needed:
 
 - `TZ` defaults to `UTC`. Use a zone such as `America/Chicago` for local search hours.
 - `PUID` and `PGID` default to `1000`. On a normal start, the entrypoint sets ownership and mode `0700` on `/config`, then drops privileges. Use a dedicated directory. It won’t change the ownership of existing files inside it.
 - `UMASK` defaults to `077`. Keep secrets private.
-- `HEMOSCOUT_HOSTS` lists additional browser or monitoring hostnames without ports.
+- `HEMOSCOUT_HOSTS` lists public host names you use to open the page, without ports. IP addresses, plain names such as `mynas`, and names ending in `.local`, `.lan`, `.home`, `.internal` or `.home.arpa` always work.
 
 With `user: "1001:1001"` (or Docker `--user 1001:1001`), prepare `/config` and its contents for those IDs first. This bypasses ownership changes and ignores `PUID` and `PGID`. A read-only root filesystem works with writable `/config` and a temporary `/tmp` as in Compose.
 
-For Unraid, use the [Docker template](../contrib/unraid/hemoscout.xml). Choose a dedicated appdata directory and matching IDs. The bridge port can be visible across your LAN. Restrict access before starting setup.
+For Unraid, use the [Docker template](../contrib/unraid/hemoscout.xml). Choose a dedicated appdata directory and matching IDs. Set the password right after the first start.
 
 ## Linux binary
 
@@ -48,7 +50,7 @@ umask 077
 ~/.local/bin/hemoscout init
 ```
 
-**Before serving**, change `bind` to `127.0.0.1` in `~/.config/hemoscout/hemoscout.conf`. Unlike Compose, a native process has no Docker port mapping to restrict access. Run `~/.local/bin/hemoscout serve` or install the [systemd user unit](../contrib/hemoscout.service). The default state directory is `~/.local/state/hemoscout`.
+The starter settings listen on every address. To keep the page on this machine, change `bind` to `127.0.0.1` in `~/.config/hemoscout/hemoscout.conf`. Run `~/.local/bin/hemoscout serve` or install the [systemd user unit](../contrib/hemoscout.service). The default state directory is `~/.local/state/hemoscout`.
 
 ## Back up and update
 

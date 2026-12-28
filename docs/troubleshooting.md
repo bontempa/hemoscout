@@ -4,8 +4,8 @@ Start with `docker compose ps` and `docker compose logs --tail=50 hemoscout`. Ch
 
 ## The page won’t open
 
-- Check which machine runs Docker. The supplied Compose file publishes only to that machine’s loopback address. Use [the SSH tunnel](install.md) from another computer.
-- For a rejected Host header, add the name without a port to `HEMOSCOUT_HOSTS` and recreate the container. For a subpath, check `url_base` and keep the path intact at the proxy.
+- Open `http://ADDRESS:8877` with the address of the machine that runs Docker, not `localhost` from another computer. Check its firewall.
+- For “This host name is not allowed”, open the page by IP address or add the name without a port to `HEMOSCOUT_HOSTS` and recreate the container. For a subpath, check `url_base` and keep the path intact at the proxy.
 - If sign-in succeeds but the page prompts again, check that you use HTTPS with `secure_cookie = yes`. For rejected saves check Host, Origin and the [proxy rules](reverse-proxy.md). After repeated failures, wait 15 minutes before trying again.
 
 ## I forgot the password

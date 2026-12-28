@@ -12,9 +12,9 @@ The hourly cap counts commands per app and pass. A command can query several ind
 
 No. Searches use the configured app’s API. Prowlarr health checks and [file verification](outcomes.md) are optional. Only file verification needs library access. Keep that mount read-only.
 
-## Why does the widget show no verified imports?
+## Why does the page show no verified imports?
 
-A grab or an import event alone doesn’t confirm that a file contains readable video and audio streams. Verification needs `ffprobe` and matching library paths. The supplied image doesn’t include `ffprobe`.
+A grab or an import event alone doesn’t confirm that a file contains readable video and audio streams. Verification needs `ffprobe` and matching library paths. The supplied image doesn’t include `ffprobe`. Import messages and the widget’s `found_week` don’t need it: they use the import record of Radarr or Sonarr.
 
 ## Can I edit an app in a file and on the page?
 
