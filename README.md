@@ -75,6 +75,12 @@ The page saves apps and notifications. For server access and housekeeping, edit 
 - [Notifications](docs/notifications.md) · [API, Homepage and Prometheus](docs/api.md) · [Reverse proxies](docs/reverse-proxy.md)
 - [Troubleshooting](docs/troubleshooting.md) · [FAQ](docs/faq.md) · [Report a security issue](SECURITY.md)
 
+## Build and release
+
+Follow the [build instructions](CONTRIBUTING.md) to compile with the pinned Blood toolchain. CI tests native Linux amd64 and arm64 builds, runs the Docker smoke test on both, and checks the [fictional dashboard](docs/preview.py) in Chromium on amd64. To repeat the browser test with `playwright-core` and its Chromium installed, run `bash .github/scripts/browser.sh`.
+
+A pushed `vX.Y.Z` tag must match the package, executable and changelog. After CI passes, the release workflow publishes the tested multi-architecture image and the standalone `hemoscout-linux-amd64` and `hemoscout-linux-arm64` binaries. Download both binaries and `SHA256SUMS` into one directory and run `sha256sum -c SHA256SUMS` to verify them.
+
 ## Credit
 
 [Houndarr](https://github.com/av1155/houndarr) inspired the limited search passes. hemoscout is an independent implementation based on public documentation. It contains no Houndarr code.

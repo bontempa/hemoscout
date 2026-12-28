@@ -1,5 +1,11 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+    # Release invokes this same workflow for version tags.
+    tags-ignore: ['v*']
+    branches: ['**']
+  pull_request:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -7,7 +13,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,6 +34,7 @@ jobs:
       - name: Check rules, CLI, server and page
         run: |
           source .github/scripts/blood.sh
+          git diff --exit-code -- package.lock
           blood check
           blood lint
           blood test
@@ -31,6 +42,42 @@ jobs:
           python3 tests/run_all.py ./hemoscout
           python3 tests/fake_engine.py ./hemoscout
           for test in tests/*.mjs; do node "$test"; done
-          BLOOD_MUSL_SYSROOT=/ blood build hemoscout.main --release --target "$(uname -m)-unknown-linux-musl" -o ./hemoscout
-          docker build -t hs-pkg-ci .
-          sh docker/smoke.sh hs-pkg-ci
+          export BLOOD_MUSL_SYSROOT=/
+          blood build hemoscout.main --release --target "$(uname -m)-unknown-linux-musl" -o ./hemoscout
+      - name: Test dashboard in Chromium
+        if: matrix.arch == 'amd64'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/ui" --no-save --ignore-scripts playwright-core@1.66.1
+          "$RUNNER_TEMP/ui/node_modules/.bin/playwright-core" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" bash .github/scripts/browser.sh
+      - name: Package static executable and smoke-test Docker image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          file hemoscout | grep 'statically linked'
+          version=$(awk -F'"' '/^    version:/ {print $2}' package.blood)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(./hemoscout --version)" = "hemoscout $version"
+          if [[ $GITHUB_REF == refs/tags/v* ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+            if [[ $ARCH == amd64 ]]; then
+              awk -v ver="$version" '/^## / {show=($2==ver); next} show' CHANGELOG.md > notes.md
+              grep -q '[^[:space:]]' notes.md
+            fi
+          fi
+          cp hemoscout "hemoscout-linux-$ARCH"
+          sha256sum "hemoscout-linux-$ARCH" > "SHA256SUMS-$ARCH"
+          docker build --build-arg VERSION="$version" --build-arg REVISION="$GITHUB_SHA" -t "hs-pkg-$ARCH" .
+          sh docker/smoke.sh "hs-pkg-$ARCH"
+          docker save "hs-pkg-$ARCH" | gzip > "image-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            hemoscout-linux-${{ matrix.arch }}
+            SHA256SUMS-${{ matrix.arch }}
+            image-${{ matrix.arch }}.tar.gz
+            notes.md
+          if-no-files-found: error
+          retention-days: 1
