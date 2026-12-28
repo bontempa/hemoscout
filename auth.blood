@@ -51,3 +51,133 @@ priv fn width(text: str) -> u64 {
     for _ in text.chars() { n += 1 }
     n
 }
+
+const PHC_PREFIX: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$"
+
+priv fn input() -> str needs { std.sys.Stdio } fails { Problem } {
+    let bad = Problem { message: "expected UTF-8 on standard input" }
+    let data = std.sys.Stdio.read_all_bytes(131072) ?? fail bad
+    let text = std.text.from_utf8_slice(data.view_of()) ?? fail bad
+    if text.ends_with("\r\n") { return text[0..text.len()-2].clone() }
+    if text.ends_with("\n") { return text[0..text.len()-1].clone() }
+    text
+}
+
+priv fn check_length(password: str) fails { Problem } {
+    if width(password) < 10 || password.len() > 16384 { fail Problem { code: 400, message: "Choose at least 10 characters (at most 16384 bytes)." } }
+}
+
+priv fn salt_of(phc: str) -> Vec<u8> fails { Problem } {
+    let bad = Problem { message: "invalid password file; use set-password" }
+    if !phc.starts_with(PHC_PREFIX) { fail bad }
+    let fields = phc[PHC_PREFIX.len()..].clone().split("$$")
+    if fields.len() != 2 { fail bad }
+    let salt = std.enc.base64_decode_vec(std.bytes.of_str(fields[0]),.StandardNoPad) ?? fail bad
+    let hash = std.enc.base64_decode_vec(std.bytes.of_str(fields[1]),.StandardNoPad) ?? fail bad
+    if salt.len() != 16 || hash.len() != 32 { fail bad }
+    salt
+}
+
+priv fn password_hash(path: str) -> str needs { Lan, std.sys.Fs } fails { Problem } {
+    let text = private_text(path,0,4096)?
+    if text.is_empty() { return "" }
+    let phc = text.trim().clone()
+    let _ = salt_of(phc)?
+    phc
+}
+
+priv fn hash_password(password: str, salt: Vec<u8>) -> str fails { Problem } {
+    let hash = std.crypto.argon2id(std.bytes.of_str(password),salt,19456,2,1,32) ?? fail Problem { message: "could not hash password" }
+    "$PHC_PREFIX${std.enc.base64_str(salt,.StandardNoPad)}$$${std.enc.base64_str(hash,.StandardNoPad)}"
+}
+
+priv fn new_password(password: str) -> str needs { std.sys.Random } fails { Problem } {
+    check_length(password)?
+    let salt = std.sys.Random.bytes(16) ?? fail Problem { message: "no random salt" }
+    hash_password(password,salt)?
+}
+
+@derive(std.Json)
+struct Challenge {
+    phc: str
+    password: str
+    replacement: str
+}
+
+priv fn hash_child() -> u8 needs { std.sys.Stdio, std.sys.Random } fails { Problem } {
+    let data = std.json.decode<Challenge>(input()?) ?? return 1
+    if !data.phc.is_empty() && !same(data.phc,hash_password(data.password,salt_of(data.phc)?)?) { return 3 }
+    if !data.replacement.is_empty() { emit(new_password(data.replacement)?) }
+    0
+}
+
+struct Failure { address: str
+    at: u64 }
+
+priv fn blocked(mut s: Server, pool: Helpers, address: str, now: u64) -> bool {
+    let keep: Vec<Failure> = []
+    let n: u64 = 0
+    for f in s.failures {
+        if f.at + 900 <= now { continue }
+        keep.push(f.clone())
+        if f.address == address { n += 1 }
+    }
+    s.failures = keep
+    for h in pool.workers { if h.address == address { n += 1 } }
+    n >= 5 || s.failures.len() >= 4096
+}
+
+priv fn denied_login(mut s: Server, address: str, now: u64) -> Reply {
+    s.failures.push(Failure { address: address.clone(), at: now })
+    refuse(401,"Sign in with the correct password or token.")
+}
+
+priv fn signed_cookie(mut s: Server, now: u64, setup: bool) -> Reply needs { std.sys.Random } fails { Problem } {
+    let id = random_hex()?
+    remember_session(mut s.sessions,id,now)
+    let reply = scoped_cookie(id,s.rules.server)
+    if setup { reply.status = "201 Created"; reply.body = "{}" }
+    reply
+}
+
+priv fn sign_in(mut s: Server, mut pool: Helpers, token: u64, path: str, req: Request, body: str, now: u64) -> Reply needs { std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let setup = path == "/setup"
+    let change = path == "/api/settings/password"
+    if setup && (!s.phc.is_empty() || s.rules.server.password_file.is_empty()) { return refuse(404,"not found") }
+    if change && s.phc.is_empty() { return refuse(404,"no password configured") }
+    if blocked(mut s,pool,req.address,now) { return refuse(429,"Too many attempts. Try again in 15 minutes.") }
+    let v = form(body)?
+    let old = field(v,if change { "old" } else { "password" })
+    if !change && !setup && old.is_empty() {
+        if !s.token.is_empty() && same(field(v,"token"),s.token) { return signed_cookie(mut s,now,false)? }
+        return denied_login(mut s,req.address,now)
+    }
+    if !setup && s.phc.is_empty() { return denied_login(mut s,req.address,now) }
+    let replacement = if change { field(v,"new") } else if setup { old.clone() } else { "" }
+    if change || setup { check_length(replacement)? }
+    let n: u64 = 0
+    for h in pool.workers { if h.token != 0 { n += 1 } }
+    if n >= 2 { return refuse(503,"Password checks busy. Try again shortly.") }
+    let data = Challenge { phc: s.phc.clone(), password: if setup { "" } else { old.clone() }, replacement }
+    spawn_helper(mut pool,s.options.state,Ticket { token, address: req.address.clone(), generation: s.phc.clone(), path: path.clone() },std.json.encode(data))?
+    Reply { status: "pending", body: "" }
+}
+
+// Only this loop publishes passwords. A check begun before a change cannot
+// issue a new session afterwards; create-only also arbitrates between servers.
+priv fn finish_login(mut s: Server, h: Worker, exit: std.sys.Exit) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Lan } fails { Problem } {
+    let setup = h.path == "/setup"
+    let path = s.rules.server.password_file.clone()
+    if !same(h.generation,s.phc) || !same(private_text(path,0,4096)?.trim(),s.phc) { return refuse(404,"Password changed. Refresh the page.") }
+    let now = now_seconds()
+    if exit == .Code(3) { return denied_login(mut s,h.address,now) }
+    if exit != .Code(0) { return refuse(503,"Password check failed.") }
+    if setup || h.path == "/api/settings/password" {
+        let phc = std.text.from_utf8_lossy(h.out.view_of())
+        let _ = salt_of(phc)?
+        save_private(path,phc,if setup { 1 } else { 0 },0)?
+        s.phc = phc
+        s.sessions = []
+    }
+    signed_cookie(mut s,now,setup)?
+}

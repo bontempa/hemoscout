@@ -159,3 +159,74 @@ priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Rand
     let open = !s.rules.server.lan.is_empty()
     "{\"now\":$now,\"version\":\"$VERSION\",\"passwordless_lan\":$open,\"apps\":[$apps],\"tidy\":${std.json.encode(tidy)},\"running\":${std.json.encode(s.job)},\"days\":${std.json.encode(days)},\"warning\":${std.json.encode(s.warning)}}"
 }
+
+@derive(std.Json)
+struct Widget {
+    status: str = "ok"
+    apps: u64
+    missing: u64 = 0
+    cutoff: u64 = 0
+    searched_today: u64 = 0
+    searched_hour: u64 = 0
+    found_week: u64 = 0
+    waiting: u64 = 0
+    next_run: u64 = 0
+    version: str = VERSION
+}
+
+priv fn gauge(mut text: str, name: str, app: str, value: u64) {
+    text.push("hemoscout_$name{app=\"$app\"} $value\n")
+}
+
+priv fn summary_reply(s: Server, now: u64, metrics: bool) -> Reply needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    let w = Widget { apps: s.rules.apps.len() }
+    let text = "# TYPE hemoscout_build_info gauge\nhemoscout_build_info{version=\"$VERSION\"} 1\n"
+    let groups: Vec<str> = []
+    for label in words("app_up missing_items cutoff_items waiting_items searches_last_hour last_cycle_timestamp_seconds") { groups.push("# TYPE hemoscout_$label gauge\n") }
+    let dir = s.options.state.clone()
+    let book = read_ledger(dir,now)?
+    let active = false
+    for i in 0..s.rules.apps.len() {
+        let name = s.rules.apps[i].name.clone()
+        let task = s.tasks[i].clone()
+        let raw = web_file("$dir/status-$name.json","")?
+        let a = AppStatus { app: name.clone(), kind: "", live: false }
+        if !raw.is_empty() { a = std.json.decode<AppStatus>(raw) ?? fail Problem { message: "invalid status" } }
+        let up = a.ok && !(task.failed && !s.job.is_some() && a.checked <= task.start.at)
+        if !s.paused.contains(name) {
+            let at = std.num.max(now,next_start(task))
+            if !active || at < w.next_run { w.next_run = at }
+            active = true
+            if !up { w.status = "problem" }
+        }
+        let hour: u64 = 0
+        for row in book.latest.values_view() {
+            if !row.live || row.app != name { continue }
+            if recent(row.at,now,3600) { hour += 1 }
+            if row.at/86400 == now/86400 { w.searched_today += 1 }
+        }
+        for row in book.repeats {
+            if !row.live || row.app != name { continue }
+            if recent(row.at,now,3600) { hour += 1 }
+            if row.at/86400 == now/86400 { w.searched_today += 1 }
+        }
+        w.searched_hour += hour
+        w.missing += std.num.min(a.missing,std.u64.MAX - w.missing)
+        w.cutoff += std.num.min(a.cutoff,std.u64.MAX - w.cutoff)
+        w.waiting += std.num.min(a.waiting,std.u64.MAX - w.waiting)
+        if !metrics {
+            let rows = std.json.decode<Vec<Attempt>>(web_file("$dir/outcomes-$name.json","[]")?) ?? fail Problem { message: "invalid outcomes" }
+            for row in rows { if row.imported && !row.audio.tracks.is_empty() && recent(row.at,now,604800) { w.found_week += 1 } }
+        }
+        gauge(mut groups[0],"app_up",name,if up { 1 } else { 0 })
+        gauge(mut groups[1],"missing_items",name,a.missing)
+        gauge(mut groups[2],"cutoff_items",name,a.cutoff)
+        gauge(mut groups[3],"waiting_items",name,a.waiting)
+        gauge(mut groups[4],"searches_last_hour",name,hour)
+        gauge(mut groups[5],"last_cycle_timestamp_seconds",name,a.checked)
+    }
+    if !active && w.apps > 0 { w.status = "paused" }
+    for group in groups { text.push(group) }
+    if metrics { return Reply { kind: "text/plain; version=0.0.4; charset=utf-8", body: text } }
+    Reply { body: std.json.encode(w) }
+}

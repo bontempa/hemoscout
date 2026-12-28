@@ -26,6 +26,11 @@ pub struct Server {
     pub options: Options
     pub rules: Rules
     pub host: str
+    pub bundle: Bundle = Bundle {}
+    pub phc: str = ""
+    pub widget_key: str = ""
+    pub failures: Vec<Failure> = []
+    pub probe: TestResult = TestResult {}
     pub token: str
     pub paused: Vec<str>
     pub tasks: Vec<Task>

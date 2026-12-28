@@ -15,13 +15,14 @@ priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
     for fd in move listeners { std.sys.Net.close_quiet(move fd) }
 }
 
-priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan } fails { std.sys.IoError, Usage, Problem } {
+priv fn run_server(o: Options, bundle: Bundle) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Signals, Lan } fails { std.sys.IoError, Usage, Problem } {
     let started = std.sys.Clock.now()
     let structured = hemocore.config.flag(std.sys.Env.var_non_empty("HEMOSCOUT_LOG_JSON") ?? "") ?? false
     // Keep the startup settings, not a path that may later point to different
     // live flags. Children open the unlinked snapshot through the parent's fd.
-    let text = std.sys.Fs.read_text(o.config) ?? fail Problem { message: "cannot read settings" }
-    let rules = parse_rules(text)?
+    let rules = merged(bundle)?
+    let extras = words(std.text.lower(std.sys.Env.var_non_empty("HEMOSCOUT_HOSTS") ?? ""))
+    for name in extras { rules.server.hosts.push(name.clone()) }
     for job in words(TIDY_JOBS) { trusted_settings(o.config, rules, job)? }
     let s = rules.server.clone()
     let token = ""
@@ -29,10 +30,12 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
         if !s.tailnet.is_empty() || !s.tailnet_name.is_empty() || !s.tailnet_devices.is_empty() {
             fail Usage { message: "tailscale settings need passwordless_lan" }
         }
-        if s.token_file.is_empty() { fail Problem { message: "serve needs token_file or passwordless_lan in [server]" } }
-        token = read_token(s.token_file)?
+        if s.token_file.is_empty() && s.password_file.is_empty() && s.proxy_header.is_empty() { fail Problem { message: "serve needs a password, token, proxy or passwordless_lan" } }
+        if !s.token_file.is_empty() { token = read_token(s.token_file)? }
+        for net in s.trusted_proxies { if Lan.network(-1,std.bytes.of_str(net)) < 0 { fail invalid("Invalid trusted proxy address.") } }
+        if words("host cookie content-length content-type authorization x-hemoscout x-api-key x-forwarded-for x-forwarded-host x-forwarded-proto x-real-ip forwarded user-agent accept referer origin").contains(s.proxy_header) { fail invalid("Use a dedicated identity header.") }
     } else {
-        if !s.token_file.is_empty() || s.secure || !s.hosts.is_empty() {
+        if !s.password_file.is_empty() || !s.proxy_header.is_empty() || !s.token_file.is_empty() || s.secure || !s.hosts.is_empty() {
             fail Usage { message: "passwordless_lan cannot be combined with token_file, secure_cookie or allow_hosts" }
         }
         if !lan_ok(s, -1, 2) {
@@ -44,15 +47,15 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
     }
     state_dir(o.state)?
     prepare_server_store(o.state)?
-    let temp = "${o.state}/.settings-${random_hex()?}"
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,0o600)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.remove(temp)?
-    std.sys.Fs.write_all(fd,std.bytes.of_str(text))?
+    let pool = Helpers {}
+    defer close_helpers(move pool)
+    let phc = password_hash(s.password_file)?
+    let widget_key = private_text(s.api_key_file,0,4096)?.trim().clone()
+    if !widget_key.is_empty() && same(widget_key,token) { fail invalid("Use different keys for sign-in and widgets.") }
     let options = o.clone()
-    options.config = "/proc/${std.sys.Process.pid()}/fd/${fd.borrow().raw_fd()}"
+    options.config = snapshot(mut pool.current,bundle,o.state)?
     let tasks = timetable(rules,o.state)?
-    let state = Server { rules, options, token, host: std.sys.Env.hostname() ?? "",
+    let state = Server { bundle: bundle.clone(), phc, widget_key, rules, options, token, host: std.sys.Env.hostname() ?? "",
         paused: paused_apps(o.state)?, tasks }
     let addr = std.sys.SocketAddr.parse_ip(s.bind, s.port.to_u16()) ?? fail Usage { message: "bind needs an IP address" }
     let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -103,6 +106,12 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
     while true {
         let now = std.sys.Clock.now()
         if now >= due {
+            // Recovery can run from the terminal while the server is up.
+            // Never revert a running instance to setup on deletion or I/O failure.
+            if !s.password_file.is_empty() {
+                let fresh = password_hash(s.password_file) ?? ""
+                if !fresh.is_empty() && !same(fresh,state.phc) { state.phc = fresh; state.sessions = [] }
+            }
             if !slot.is_some() {
                 tick(mut state, mut poll, mut slot) catch {
                     Problem { message, .. } => {
@@ -118,7 +127,9 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
             now = std.sys.Clock.now()
             due = now + 1000000000
         }
+        reap_helpers(mut state,mut poll,mut pool,mut clients,now)
         let wake = due
+        if !pool.workers.is_empty() { wake = std.num.min(wake,now+10000000) }
         // If procfs is unavailable, look at the private capture stream on a short beat.
         if slot.is_some() && state.pipe < 0 { wake = std.num.min(wake, now + 50000000) }
         for i in 0..listeners.len() {
@@ -140,6 +151,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
             if e.token.raw == 2 { let _ = std.sys.Signals.try_recv(watcher)?; return }
         }
         update(mut state, mut poll, mut slot)
+        if !slot.is_some() && !pool.previous.is_empty() { close_files(std.mem.replace(mut pool.previous,[])) }
         for e in events {
             if e.token.raw >= 4 && e.token.raw < 4+listeners.len() {
                 let index = e.token.raw-4
@@ -151,7 +163,7 @@ priv fn run_server(o: Options, _r: Rules) needs { std.os.Libc, std.sys.Net, std.
                         resume[index] = std.sys.Clock.now() + ACCEPT_BACKOFF
                     }
                 }
-            } else if e.token.raw != 3 { client_event(mut state, mut poll, mut slot, mut clients, e) }
+            } else if e.token.raw != 3 { client_event(mut state, mut poll, mut pool, mut slot, mut clients, e) }
         }
     }
 }

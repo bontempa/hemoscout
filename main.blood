@@ -1,10 +1,15 @@
 /// Command line, service wiring and exit codes.
 namespace hemoscout
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "1.0.0"
 const HELP: str = """
     hemoscout [--config FILE] [--state DIR] command
 
+      init                           create starter settings if missing
+      set-password                   read a new password from standard input
+      healthcheck                    probe this server's /health
+      check-app APP                  check type, connection and credentials
+      notify-test                    send a test message
       serve                          web page and scheduler
       run APP [--dry-run]            one search cycle now, ignoring the search hours
       tidy queue|health|lists [--dry-run]
@@ -54,8 +59,8 @@ priv fn parse_args(args: Vec<str>) -> Options fails { Usage } {
     }
     let n = o.args.len()
     let fits = match o.cmd {
-        "serve" | "check" | "status" => n == 0
-        "run" | "tidy" | "import-searches" | "new-token" => n == 1
+        "init" | "internal-hash" | "internal-test" | "set-password" | "healthcheck" | "notify-test" | "serve" | "check" | "status" => n == 0
+        "check-app" | "run" | "tidy" | "import-searches" | "new-token" => n == 1
         "history" => n == 1 || n == 2
         "review" => n == 0 || n == 2 || n == 3
         _ => false
@@ -75,9 +80,33 @@ priv fn execute(o: Options) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll
     if o.cmd == "--help" { emit(HELP); return 0 }
     if o.cmd == "--version" { emit("hemoscout $VERSION\n"); return 0 }
     if o.cmd == "new-token" { new_token(o.args[0])?; return 0 }
-    let r = load_rules(o.config)?
+    if o.cmd == "internal-hash" { return hash_child()? }
+    if o.cmd == "internal-test" { return test_child(o.state)? }
+    if o.cmd == "init" { init_file(o.config)?; return 0 }
+    if o.cmd == "healthcheck" {
+        let config = std.sys.Fs.read_text(o.config) ?? return 1
+        let rules = parse_rules(config) ?? return 1
+        return healthcheck(rules.server) ?? 1
+    }
+    let bundle = load_bundle(o.config)?
+    if o.cmd == "serve" { run_server(o,bundle)?; return 0 }
+    let r = merged(bundle)?
+    if o.cmd == "set-password" {
+        if r.server.password_file.is_empty() { fail invalid("Set password_file first.") }
+        save_private(r.server.password_file,new_password(input()?)?,0,0)?
+        return 0
+    }
+    let files: Vec<std.os.Fd> = []
+    defer close_files(move files)
+    if !bundle.keys.is_empty() || !bundle.destination.is_empty() {
+        state_dir(o.state)?
+        let page = pinned_rules(mut files,bundle,o.state)?
+        for i in 0..page.apps.len() { r.apps[bundle.main.apps.len()+i].key_file = page.apps[i].key_file.clone() }
+        if !bundle.destination.is_empty() { r.notify = page.notify.clone() }
+    }
+    if o.cmd == "check-app" { emit("${app_check(configured_app(r,o.args[0])?)?}\n"); return 0 }
+    if o.cmd == "notify-test" { notify_test(r)?; return 0 }
     if o.cmd == "history" { return run_history(o)? }
-    if o.cmd == "serve" { run_server(o, r)?; return 0 }
     if o.cmd == "run" { return run_cycle(o, r)? }
     if o.cmd == "tidy" { return run_tidy(o, r)? }
     if o.cmd == "check" { return run_check(o, r)? }
