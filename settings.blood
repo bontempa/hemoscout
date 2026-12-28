@@ -1,0 +1,336 @@
+/// apps.conf is data, not a second way to configure the server or run hooks.
+namespace hemoscout
+
+struct Bundle {
+    dir: str = ""
+    main_text: str = ""
+    main: Rules = Rules {}
+    page: Rules = Rules {}
+    keys: Vec<str> = []
+    destination: str = ""
+}
+
+priv fn private_text(path: str, keys: i32, limit: u64) -> str needs { Lan, std.sys.Fs } fails { Problem } {
+    if path.is_empty() { return "" }
+    let raw = Lan.file(std.bytes.of_str(path),keys)
+    if raw == -2 { return "" }
+    let bad = Problem { message: "Expected a private regular file (0600), not a link." }
+    if raw < 0 { fail bad }
+    let fd = std.os.from_raw(raw)
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.sys.Fs.read_regular_bounded_fd(fd,limit) ?? fail bad
+    if b.len() == 0 { fail bad }
+    std.text.from_utf8_slice(b.view_of()) ?? fail bad
+}
+
+priv fn save_private(path: str, data: str, mode: i32, keys: i32) needs { Lan } fails { Problem } {
+    if Lan.save(std.bytes.of_str(path),std.bytes.of_str(data),mode,keys) != 0 {
+        fail Problem { message: "Cannot save private settings. Check permissions and links." }
+    }
+}
+
+priv fn invalid(why: str) -> Problem { Problem { code: 400, message: why.clone() } }
+
+priv fn form(body: str) -> std.json.Value fails { Problem } {
+    let bad = invalid("Expected a JSON object with unique field names.")
+    let v = std.json.Value.parse(body) ?? fail bad
+    if v is .Object { keys, .. } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if seen.contains(k) { fail bad }
+            seen.insert(k)
+        }
+        return v
+    }
+    fail bad
+}
+
+priv fn field(v: std.json.Value, name: str) -> str {
+    let item = v.get(name) ?? return ""
+    if item is .Str { value } { return value.clone() }
+    ""
+}
+
+priv fn single(value: str) -> bool {
+    if value.contains("#") || value.trim() != value { return false }
+    for c in std.bytes.of_str(value) { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn url_ok(url: str, notify: bool) -> bool {
+    if !single(url) || url.contains(" ") || url.contains("\\") || url.contains("\"") || url.contains("@") || url.len() > 4000 { return false }
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { return false }
+    if !notify && (url.contains("?") || url.ends_with("//")) { return false }
+    let host = url[start..].clone().split("/")[0].split("?")[0].clone()
+    if host.is_empty() { return false }
+    if host.starts_with("[") { return host_allowed(host,"",[]) }
+    let parts = host.split(":")
+    if parts[0].is_empty() || parts.len() > 2 { return false }
+    if parts.len() == 2 && (number(parts[1]) == 0 || number(parts[1]) > 65535) { return false }
+    for c in std.bytes.of_str(parts[0]) { if !alnum(c,false) && c != '-' && c != '_' && c != '.' { return false } }
+    true
+}
+
+priv fn checked_key(text: str) -> str fails { Problem } {
+    let bad = invalid("Enter an API key of 16 to 128 letters and digits.")
+    let k = key_text(text,"") ?? fail bad
+    if k != text { fail bad }
+    k
+}
+
+priv fn list_value(v: std.json.Value) -> str fails { Problem } {
+    let bad = invalid("Expected a list of words.")
+    let out = ""
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let item = items.get(i).clone()
+            if item is .Str { value } {
+                if !single(value) || value.is_empty() || value.contains(",") || value.contains(" ") { fail bad }
+                if i > 0 { out.push(" ") }
+                out.push(value)
+            } else { fail bad }
+        }
+        return out
+    }
+    fail bad
+}
+
+priv fn setting_value(k: str, v: std.json.Value) -> str fails { Problem } {
+    if k.ends_with("_tags") || k == "on" { return list_value(v)? }
+    let bad = invalid("Invalid setting value.")
+    if words("type url order hours arr_root library_root").contains(k) {
+        if v is .Str { value } { if single(value) { return value.clone() } }
+        fail bad
+    }
+    if v is .Bool { value } { return if value { "yes" } else { "no" } }
+    if v is .Number { .. } { return std.json.encode(v) }
+    fail bad
+}
+
+priv fn app_form(v: std.json.Value, name: str, path: str) -> App fails { Problem } {
+    if !valid_app_name(name) || name.starts_with("-") { fail invalid("Use 1 to 32 lowercase letters, digits and dashes. Do not start with a dash.") }
+    let a = App { name: name.clone(), kind: "", key_file: path.clone() }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if k == "key" || k == "name" || k == "managed" || k == "has_key" { continue }
+            if !valid_key_name(k) || k == "key_file" { fail invalid("Unknown app setting.") }
+            let val = setting_value(k,values.get(i))?
+            if val.is_empty() && (k == "arr_root" || k == "library_root") { continue }
+            app_setting(mut a,k,val,0) catch { Usage { message } => fail invalid(message) }
+        }
+    }
+    if !url_ok(field(v,"url"),false) || a.kind.is_empty() { fail invalid("Set the app type and an http:// or https:// address.") }
+    a
+}
+
+priv fn valid_key_name(k: str) -> bool {
+    if k.is_empty() || k.len() > 32 { return false }
+    for c in std.bytes.of_str(k) { if (c < 'a' || c > 'z') && c != '_' { return false } }
+    true
+}
+
+priv fn pass_fields(name: str, p: Pass) -> str {
+    let text = ",\"$name\":${p.on},\"${name}_batch\":${p.batch},\"${name}_days\":${p.cooldown_days},\"${name}_per_hour\":${p.cap},\"${name}_skip_tags\":${std.json.encode(p.skip_tags)}"
+    if name != "upgrade" { text.push(",\"${name}_group\":${p.group}") }
+    text
+}
+
+priv fn app_fields(a: App) -> str {
+    let order = if a.random { "random" } else { "oldest" }
+    let s = "\"type\":\"${a.kind}\",\"url\":${std.json.encode(a.url)},\"order\":\"$order\""
+    s.push(",\"live\":${a.live},\"every_minutes\":${a.every_minutes},\"verify_tls\":${a.verify_tls}")
+    s.push(",\"grace_hours\":${a.grace_hours},\"hot_window_hours\":${a.hot_window_hours},\"hot_every_hours\":${a.hot_every_hours}")
+    s.push(",\"queue_limit\":${a.queue_limit},\"outcomes\":${a.outcomes},\"adaptive\":${a.adaptive},\"series_window\":${a.series_window}")
+    s.push(",\"hours\":${std.json.encode(a.hours)},\"library_root\":${std.json.encode(a.library_root)},\"arr_root\":${std.json.encode(a.arr_root)}")
+    s.push(",\"only_tags\":${std.json.encode(a.only_tags)},\"skip_tags\":${std.json.encode(a.skip_tags)}")
+    s.push(pass_fields("missing",a.missing))
+    s.push(pass_fields("cutoff",a.cutoff))
+    s.push(pass_fields("upgrade",a.upgrade))
+    s
+}
+
+priv fn settings_json(s: Server) -> Reply {
+    let cfg = s.rules.server.clone()
+    let apps = ""
+    for a in s.rules.apps {
+        if !apps.is_empty() { apps.push(",") }
+        let owner = if has_app(s.bundle.main,a.name) { "file" } else { "page" }
+        apps.push("{\"name\":\"${a.name}\",\"managed\":\"$owner\",\"has_key\":${!a.key_file.is_empty()},${app_fields(a)}}")
+    }
+    let n = s.rules.notify.clone()
+    let who = if n.kind.is_empty() { "none" } else if s.bundle.main.notify.kind.is_empty() { "page" } else { "file" }
+    let notify = "{\"kind\":\"${n.kind}\",\"managed\":\"$who\",\"on\":${std.json.encode(n.on)},\"has_url\":${!n.url_file.is_empty()}}"
+    let setup = "{\"password\":${!s.phc.is_empty()},\"token\":${!s.token.is_empty()},\"proxy\":${!cfg.proxy_header.is_empty()},\"api_key\":${!cfg.api_key_file.is_empty()},\"has_api_key\":${!s.widget_key.is_empty()}}"
+    Reply { body: "{\"editable\":${cfg.web_settings},\"apps\":[$apps],\"notify\":$notify,\"setup\":$setup}" }
+}
+
+// Use one field list for the JSON projection and the file. No incoming
+// string is interpolated as a section, path or raw setting name.
+priv fn key_binding(a: App, key: str) -> str {
+    digest("${a.kind}\n${a.url}\n${a.verify_tls}\n$key")
+}
+
+priv fn page_text(page: Rules, keys: Vec<str>) -> str fails { Problem } {
+    let text = "# Managed by hemoscout.\n"
+    for i in 0..page.apps.len() {
+        let a = page.apps[i].clone()
+        text.push("\n[app ${a.name}]\nkey_file = ${a.key_file} # ${key_binding(a,keys[i])}\n")
+        let v = form("{${app_fields(a)}}")?
+        if v is .Object { keys: names, values } {
+            for j in 0..names.len() {
+                let k = names.get(j).clone()
+                let value = setting_value(k,values.get(j))?
+                if !value.is_empty() { text.push("$k = $value\n") }
+            }
+        }
+    }
+    let n = page.notify.clone()
+    if !n.kind.is_empty() {
+        text.push("\n[notify]\nkind = ${n.kind}\nurl_file = ${n.url_file}\non =")
+        for item in n.on { text.push(" $item") }
+        text.push("\n")
+    }
+    text
+}
+
+priv fn app_index(page: Rules, name: str) -> u64 {
+    for i in 0..page.apps.len() { if page.apps[i].name == name { return i } }
+    page.apps.len()
+}
+
+priv fn reuse_key(b: Bundle, a: App, key: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !key.is_empty() { return checked_key(key)? }
+    let i = app_index(b.page,a.name)
+    let stored = if i == b.page.apps.len() { configured_app(b.main,a.name) ?? fail invalid("Enter the app API key.") } else { b.page.apps[i].clone() }
+    if a.url != stored.url || a.kind != stored.kind || (stored.verify_tls && !a.verify_tls) {
+        fail invalid("Enter the key again after changing the address, type or TLS protection.")
+    }
+    if i < b.page.apps.len() { return b.keys[i].clone() }
+    let bad = invalid("Cannot read the app key.")
+    let fd = std.sys.Fs.open(stored.key_file,.ReadNonBlockNoFollow) ?? fail bad
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.sys.Fs.read_regular_bounded_fd(fd,1048576) ?? fail bad
+    key_text(std.text.from_utf8_slice(data.view_of()) ?? fail bad,"") ?? fail bad
+}
+
+priv fn probe_start(mut s: Server, mut pool: Helpers, v: std.json.Value, notify: bool) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Problem } {
+    if s.probe.running { return refuse(409,"A test is running.") }
+    let p = ProbeInput { kind: field(v,"kind"), url: field(v,"url"), notify }
+    if notify {
+        if p.kind.is_empty() { p.kind = s.rules.notify.kind.clone() }
+        if p.url.is_empty() && p.kind == s.bundle.page.notify.kind { p.url = s.bundle.destination.clone() }
+        if !words(NOTIFY_KINDS).contains(p.kind) || !url_ok(p.url,true) { fail invalid("Enter a notification service and address.") }
+    } else {
+        let name = field(v,"name")
+        let a = app_form(v,if name.is_empty() { "test" } else { name.clone() },"")?
+        if name.is_empty() && field(v,"key").is_empty() { fail invalid("Enter the key or a saved app name.") }
+        p.key = reuse_key(s.bundle,a,field(v,"key"))?
+        p.kind = a.kind.clone()
+        p.url = a.url.clone()
+        p.verify = a.verify_tls
+    }
+    spawn_helper(mut pool,s.options.state,Ticket {},std.json.encode(p))?
+    s.probe = TestResult { running: true }
+    Reply { status: "202 Accepted", body: std.json.encode(s.probe) }
+}
+
+priv fn manage_api_key(mut s: Server, action: str) -> Reply needs { Lan, std.sys.Random } fails { Problem } {
+    let path = s.rules.server.api_key_file.clone()
+    if path.is_empty() { return refuse(404,"Set api_key_file first.") }
+    if action == "delete" {
+        save_private(path,"",2,0)?
+        s.widget_key = ""
+        return Reply { body: "{}" }
+    }
+    if action != "create" { fail invalid("Use create or delete.") }
+    let key = random_hex()?
+    save_private(path,key,0,0)?
+    s.widget_key = key.clone()
+    Reply { body: "{\"key\":\"$key\"}" }
+}
+
+priv fn edit_settings(mut s: Server, mut pool: Helpers, path: str, v: std.json.Value) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, Lan } fails { Problem } {
+    if path == "/api/settings/api-key" { return manage_api_key(mut s,field(v,"action"))? }
+    if path == "/api/settings/test" || path == "/api/settings/notify/test" { return probe_start(mut s,mut pool,v,path.ends_with("/notify/test"))? }
+    let b = s.bundle.clone()
+    let file = "${b.dir}/apps.conf"
+    let key_path = ""
+    let secret = ""
+    let old = ""
+    let conflict = refuse(409,"This section is managed in the main settings file.")
+    let missing = refuse(404,"not found")
+    if path == "/api/settings/notify" || path == "/api/settings/notify/delete" {
+        if !b.main.notify.kind.is_empty() { return conflict }
+        key_path = "${b.dir}/keys/notify.url"
+        old = b.destination.clone()
+        if path.ends_with("/delete") {
+            if old.is_empty() { return missing }
+            b.page.notify = Notify {}
+            b.destination = ""
+        } else {
+            let kind = field(v,"kind")
+            let on = list_value(v.get("on") ?? fail invalid("Choose at least one event."))?
+            if !words(NOTIFY_KINDS).contains(kind) || on.is_empty() { fail invalid("Choose a service and at least one event.") }
+            let n = Notify { kind, url_file: key_path.clone() }
+            notify_setting(mut n,"on",on,0) catch { Usage { message } => fail invalid(message) }
+            secret = field(v,"url")
+            if secret.is_empty() && n.kind == b.page.notify.kind { secret = old.clone() }
+            if !url_ok(secret,true) { fail invalid("Enter a notification address.") }
+            b.destination = secret.clone()
+            b.page.notify = n
+        }
+    } else {
+        let parts = path.split("/")
+        let remove = parts.len() == 6 && parts[3] == "apps" && parts[5] == "delete"
+        if !remove && path != "/api/settings/apps" { return missing }
+        let name = if remove { parts[4].clone() } else { field(v,"name") }
+        if !valid_app_name(name) || name.starts_with("-") { fail invalid("Use a lowercase app name with letters, digits and dashes.") }
+        if has_app(b.main,name) { return conflict }
+        key_path = "${b.dir}/keys/$name.key"
+        let i = app_index(b.page,name)
+        if i < b.keys.len() { old = b.keys[i].clone() }
+        if remove {
+            if i == b.keys.len() { return missing }
+            let _ = b.keys.try_remove(i)
+            let _ = b.page.apps.try_remove(i)
+        } else {
+            let a = app_form(v,name,key_path)?
+            secret = reuse_key(b,a,field(v,"key"))?
+            if i == b.keys.len() { b.keys.push(secret.clone()); b.page.apps.push(a) }
+            else { b.keys[i] = secret.clone(); b.page.apps[i] = a }
+        }
+    }
+    let server = b.main.server.clone()
+    if key_path == server.api_key_file || key_path == server.token_file || key_path == server.password_file || key_path == b.main.notify.url_file { return conflict }
+    for a in b.main.apps { if key_path == a.key_file { return conflict } }
+    let rules = merged(b)?
+    rules.server = s.rules.server.clone()
+    let tasks = timetable(rules,s.options.state) ?? fail invalid("Cannot prepare the new schedule.")
+    for i in 0..tasks.len() {
+        for t in s.tasks {
+            if tasks[i].start.what == t.start.what && tasks[i].start.app == t.start.app { tasks[i].failed = t.failed }
+        }
+    }
+    let text = page_text(b.page,b.keys)?
+    let files: Vec<std.os.Fd> = []
+    defer close_files(move files)
+    let config = snapshot(mut files,b,s.options.state)?
+    let disk = private_text(key_path,1,4096)?
+    if disk.trim() != old { return refuse(409,"Credential changed on disk. Restart before editing.") }
+    if !secret.is_empty() && old != secret { save_private(key_path,secret,0,1)? }
+    if (try save_private(file,text,0,0)).is_err() {
+        if !secret.is_empty() && old != secret { save_private(key_path,old,if old.is_empty() { 2 } else { 0 },1)? }
+        fail Problem { message: "Cannot replace apps.conf." }
+    }
+    let prior = std.mem.replace(mut pool.current,std.mem.replace(mut files,[]))
+    if s.job.is_some() && pool.previous.is_empty() { close_files(std.mem.replace(mut pool.previous,move prior)) }
+    else { close_files(move prior) }
+    s.options.config = config
+    s.rules = rules
+    s.tasks = tasks
+    s.bundle = b
+    if secret.is_empty() { save_private(key_path,"",2,1)? }
+    settings_json(s)
+}

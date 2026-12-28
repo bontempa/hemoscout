@@ -7,6 +7,10 @@ const HEALTH: u64 = 1
 const TAILNET: u64 = 2
 
 pub extern service Lan {
+    fn peer(fd: i32, half: i32) -> u64 = "hemoscout_peer";
+    fn network(fd: i32, cidr: [u8]) -> i32 = "hemoscout_net";
+    fn file(path: [u8], keys: i32) -> i32 = "hemoscout_file";
+    fn save(path: [u8], text: [u8], mode: i32, keys: i32) -> i32 = "hemoscout_save";
     fn local(fd: i32) -> i32 = "hemoscout_local";
     fn check(fd: i32, addr: [u8], network: [u8], listener: i32) -> i32 = "hemoscout_lan";
     fn tailnet_listen(addr: [u8], devices: [u8], port: u32) -> i32 = "hemoscout_tailnet_listen";

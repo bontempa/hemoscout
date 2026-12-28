@@ -1,11 +1,6 @@
 /// The public shell never embeds state, credentials or settings.
 namespace hemoscout
 
-@derive(std.Json)
-pub struct Login {
-    pub token: str
-}
-
 priv fn web_array(path: str) -> str needs { std.sys.Fs } fails { Problem, std.json.Bad } {
     let text = web_file(path,"[]")?
     if !std.json.Value.parse(text)?.is_array() { fail Problem { message: "invalid list" } }
@@ -28,29 +23,57 @@ priv fn set_cookie(id: str, secure: bool) -> Reply {
     Reply { status: "204 No Content", body: "", cookie }
 }
 
-priv fn route(mut s: Server, mut poll: std.sys.Poller, mut slot: Option<std.sys.IoChild>, req: Request, body: str) -> Reply needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { Problem, std.json.Bad } {
+priv fn scoped_cookie(id: str, cfg: ServerRules) -> Reply {
+    let reply = set_cookie(id,cfg.secure)
+    if !cfg.url_base.is_empty() { reply.cookie = reply.cookie.replace("Path=/;","Path=${cfg.url_base};") }
+    reply
+}
+
+priv fn session_json(s: Server, signed: bool, proxy: bool) -> Reply {
+    let methods: Vec<str> = []
+    let setup = s.phc.is_empty() && !s.rules.server.password_file.is_empty()
+    if !s.phc.is_empty() { methods.push("password") }
+    if !s.token.is_empty() { methods.push("token") }
+    Reply { body: "{\"signed_in\":$signed,\"setup\":$setup,\"methods\":${std.json.encode(methods)},\"proxy\":$proxy,\"version\":\"$VERSION\"}" }
+}
+
+priv fn route(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut slot: Option<std.sys.IoChild>, token: u64, req: Request, body: str) -> Reply needs { std.os.Libc, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Lan } fails { Problem, std.json.Bad } {
     let url = req.path.split("?")
     let path = url[0].clone()
     let lan = !s.rules.server.lan.is_empty()
     if lan && (path == "/login" || path == "/logout") { return refuse(404,"not found") }
+    if req.post && (req.proxy || !s.rules.server.proxy_header.is_empty()) { let _ = form(body)? }
     let now = now_seconds()
     if !req.post {
         if path == "/" { return Reply { kind: "text/html; charset=utf-8", body: page() } }
         if path == "/health" { return Reply { kind: "text/plain; charset=utf-8", body: "ok" } }
         if path == "/version" { return Reply { body: std.json.encode(VERSION) } }
-    } else if path == "/login" {
-        let login = std.json.decode<Login>(body) ?? return refuse(401,"sign in")
-        if !same(login.token, s.token) { return refuse(401,"sign in") }
-        let id = random_hex()?
-        remember_session(mut s.sessions, id, now)
-        return set_cookie(id, s.rules.server.secure)
+    } else if path == "/login" || path == "/setup" {
+        return sign_in(mut s,mut pool,token,path,req,body,now)?
     }
-    if !lan && !same(req.bearer, s.token) && !known(s.sessions, req.cookie, now) { return refuse(401,"sign in") }
+    let signed = lan || req.proxy || (!s.token.is_empty() && same(req.bearer,s.token)) || known(s.sessions,req.cookie,now)
+    if !req.post && path == "/api/session" { return session_json(s,signed,req.proxy) }
+    if !req.post && (path == "/api/v1/widget" || path == "/metrics") {
+        if !signed && (s.widget_key.is_empty() || (!same(req.api_key,s.widget_key) && !same(req.bearer,s.widget_key))) {
+            if s.widget_key.is_empty() && s.phc.is_empty() && s.token.is_empty() && s.rules.server.proxy_header.is_empty() { return refuse(404,"not found") }
+            return refuse(401,"sign in")
+        }
+        return summary_reply(s,now,path == "/metrics")?
+    }
+    if !signed { return refuse(401,"sign in") }
+    if path == "/api/settings" && !req.post { return settings_json(s) }
+    if path.starts_with("/api/settings/") {
+        if !s.rules.server.web_settings { return refuse(403,"Page editing is disabled.") }
+        if !req.post && path == "/api/settings/test" { return Reply { body: std.json.encode(s.probe) } }
+        if !req.post { return refuse(405,"method not allowed") }
+        if path == "/api/settings/password" { return sign_in(mut s,mut pool,token,path,req,body,now)? }
+        return edit_settings(mut s,mut pool,path,form(body)?)?
+    }
     if path == "/logout" && req.post {
         for i in 0..s.sessions.len() {
             if same(s.sessions[i].id, req.cookie) { let _ = s.sessions.try_remove(i); break }
         }
-        return set_cookie("", s.rules.server.secure)
+        return scoped_cookie("", s.rules.server)
     }
     let parts = path.split("/")
     let wrong = refuse(405,"method not allowed")

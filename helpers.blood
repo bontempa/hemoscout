@@ -1,0 +1,155 @@
+/// Small, independent jobs. A socket waiting for a hash is off the poll;
+/// the connection token, never its descriptor, claims the answer.
+namespace hemoscout
+
+@derive(std.Json)
+struct TestResult {
+    running: bool = false
+    ok: bool = false
+    message: str = ""
+}
+
+linear struct Worker {
+    child: std.sys.IoChild
+    token: u64
+    address: str
+    generation: str
+    path: str
+    data: str
+    sent: u64 = 0
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    until: u64
+}
+
+linear struct Helpers {
+    workers: Vec<Worker> = []
+    current: Vec<std.os.Fd> = []
+    previous: Vec<std.os.Fd> = []
+}
+
+priv fn close_files(move files: Vec<std.os.Fd>) needs { std.sys.Fs } {
+    for fd in move files { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn close_helpers(move pool: Helpers) needs { std.sys.Process, std.sys.Fs } {
+    let Helpers { workers, current, previous } = move pool
+    close_files(move current)
+    close_files(move previous)
+    for h in move workers { let Worker { child, .. } = move h; std.sys.IoChild.abort(move child) }
+}
+
+struct Ticket {
+    token: u64 = 0
+    address: str = ""
+    generation: str = ""
+    path: str = ""
+}
+
+priv fn spawn_helper(mut pool: Helpers, dir: str, ticket: Ticket, data: str) needs { std.sys.Process, std.sys.Clock } fails { Problem } {
+    let cmd = std.sys.command("/proc/self/exe")
+    cmd.args = ["--state",dir.clone(),if ticket.token == 0 { "internal-test" } else { "internal-hash" }]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    opts.own_group = true
+    let child = std.sys.spawn_io(cmd,opts) ?? fail Problem { message: "could not start helper" }
+    pool.workers.push(Worker { child: move child, token: ticket.token, address: ticket.address.clone(), generation: ticket.generation.clone(), path: ticket.path.clone(), data: data.clone(), until: std.sys.Clock.now() + 25 * 1000000000 })
+}
+
+priv fn progress(mut h: Worker, now: u64) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    if now >= h.until { return .Some(.Unknown) }
+    if !h.data.is_empty() {
+        let n = h.child.write_some(std.bytes.of_str(h.data)[h.sent..]) catch {
+            std.sys.IoError { kind, .. } => { if kind == .WouldBlock { return .None }; return .Some(.Unknown) }
+        }
+        h.sent += n
+        if h.sent < h.data.len() { return .None }
+        h.child.close_stdin()
+        h.data = ""
+    }
+    let status = h.child.try_wait() ?? return .Some(.Unknown)
+    if status.is_some() { let _ = h.child.read_stdout_within(mut h.out,0) ?? 0 }
+    status
+}
+
+priv fn reap_helpers(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut clients: Vec<WebClient>, now: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, Lan } {
+    let i = pool.workers.len()
+    while i > 0 {
+        i -= 1
+        let .Some(exit) = progress(mut pool.workers[i],now) else { continue }
+        if pool.workers.try_remove(i) is .Some(worker) {
+            let h = move worker
+            if h.token == 0 {
+                let ok = exit == .Code(0)
+                s.probe = TestResult { ok, message: if ok { std.text.from_utf8_lossy(h.out.view_of()) } else { "Connection failed. Check the address, credentials and service type." } }
+            } else {
+                let reply = finish_login(mut s,h,exit) catch { Problem { message, code } => refuse(code,message) }
+                for j in 0..clients.len() {
+                    if clients[j].token != h.token || !clients[j].io.pending { continue }
+                    let fd = clients[j].fd.borrow().raw_fd()
+                    clients[j].io = Exchange { until: now+REPLY_NS, sending: true, bytes: reply_bytes(reply) }
+                    if (try std.sys.Poll.register(mut poll,fd,std.sys.Token { raw: h.token },std.sys.Interest.of(.Writable))).is_err() { clients[j].io.until = 0 }
+                    break
+                }
+            }
+            let Worker { child, .. } = move h
+            if exit == .Unknown { std.sys.IoChild.abort(move child) } else { let _ = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown }
+        }
+    }
+}
+
+@derive(std.Json)
+struct ProbeInput {
+    kind: str
+    url: str
+    key: str = ""
+    verify: bool = true
+    notify: bool = false
+}
+
+priv fn test_child(dir: str) -> u8 needs { Lan, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process } fails { Problem } {
+    let p = std.json.decode<ProbeInput>(input()?) ?? return 1
+    if p.notify {
+        let path = "$dir/.probe-${random_hex()?}"
+        save_private(path,p.url,1,0)?
+        defer remove_probe(path)
+        notify_test(Rules { notify: Notify { kind: p.kind.clone(), url_file: path.clone(), on: ["problem"] } })?
+        emit("Test message sent.")
+    } else {
+        let files: Vec<std.os.Fd> = []
+        defer close_files(move files)
+        let path = pin(mut files,dir,p.key)?
+        let a = App { name: "test", kind: p.kind.clone(), url: p.url.clone(), key_file: path, verify_tls: p.verify }
+        let result = app_check(a)?
+        if result.contains(p.key) || result.len() > 96 { return 1 }
+        emit("$result answered")
+    }
+    0
+}
+
+priv fn remove_probe(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? return }
+
+priv fn healthcheck(cfg: ServerRules) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let host = if cfg.bind == "0.0.0.0" || !cfg.lan.is_empty() { "127.0.0.1" } else if cfg.bind == "::" { "::1" } else { cfg.bind.clone() }
+    let addr = std.sys.SocketAddr.parse_ip(host,cfg.port.to_u16()) ?? return 1
+    let conn = std.sys.Net.connect(addr,.Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.set_nonblocking(conn,true)?
+    let poll = std.sys.Poll.open()?
+    defer close_poll(mut poll)
+    std.sys.Poll.register(mut poll,conn.borrow().raw_fd(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Readable))?
+    let tx = std.bytes.Bytes.new()
+    let name = if host.contains(":") { "[$host]" } else { host.clone() }
+    tx.push_str("GET /health HTTP/1.0\r\nHost: ${authority(name,cfg.port)}\r\n\r\n")
+    if std.sys.Net.send_from(conn,tx,0)? != tx.len() { return 1 }
+    let events: Vec<std.sys.PollEvent> = []
+    let data = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 2 * 1000000000
+    while data.len() < 4096 {
+        let now = std.sys.Clock.now()
+        if now >= end { return 1 }
+        let _ = std.sys.Poll.wait(mut poll,mut events,.Some(end-now))?
+        if events.is_empty() { return 1 }
+        if std.sys.Net.recv_upto(conn,mut data,4096)? == 0 { break }
+    }
+    if (reply_text(data.view_of()) ?? "") == "ok" { 0 } else { 1 }
+}

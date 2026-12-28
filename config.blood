@@ -188,6 +188,7 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
             if section.starts_with("app ") {
                 let name = section[4..].trim().clone()
                 if !valid_app_name(name) { fail bad_line(n, "an app name uses a-z, 0-9 and -") }
+                if has_app(r,name) { fail bad_line(n,"duplicate app") }
                 if r.apps.len() >= 16 { fail bad_line(n, "at most 16 apps") }
                 r.apps.push(App { name: name.clone(), kind: "", line: n })
             } else if section.starts_with("tidy ") {
@@ -222,14 +223,99 @@ priv fn parse_rules(text: str) -> Rules fails { Usage } {
     r
 }
 
-priv fn load_rules(path: str) -> Rules needs { std.sys.Fs } fails { Usage } {
+
+priv fn beside(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { return "." }
+    dir
+}
+
+priv fn init_file(path: str) needs { Lan } fails { Problem } {
+    let dir = beside(path)
+    if !single(dir) { fail invalid("Unsupported character in settings directory.") }
+    save_private(path,"[server]\nbind = 0.0.0.0\nport = 8877\npassword_file = $dir/password\napi_key_file = $dir/api-key\nweb_settings = yes\n",3,0)?
+}
+
+priv fn load_bundle(path: str) -> Bundle needs { Lan, std.sys.Fs } fails { Problem, Usage } {
     let text = std.sys.Fs.read_text(path) ?? fail Usage { message: "cannot read settings file $path" }
-    parse_rules(text)?
+    let main = parse_rules(text)?
+    let dir = beside(path)
+    let paths = Set.new<str>()
+    let s = main.server.clone()
+    for file in [path.clone(),s.api_key_file.clone(),s.password_file.clone(),s.token_file.clone()] {
+        if file.is_empty() { continue }
+        if paths.contains(file) || (s.web_settings && file == "$dir/apps.conf") { fail invalid("Use separate settings and credential files.") }
+        paths.insert(file.clone())
+    }
+    let b = Bundle { dir, main_text: text, main }
+    if !b.main.server.web_settings || path.starts_with("/proc/") { return b }
+    if !single(b.dir) || path == "${b.dir}/apps.conf" || path == "apps.conf" { fail invalid("Choose a main file other than apps.conf in a plain directory.") }
+    let extra = private_text("${b.dir}/apps.conf",0,1048576)?
+    for raw in extra.split("\n") {
+        let line = raw.split("#")[0].trim().clone()
+        if line.starts_with("[") && line.ends_with("]") {
+            let name = line[1..line.len()-1].trim().clone()
+            if name != "notify" && !name.starts_with("app ") { fail invalid("apps.conf only allows apps and notifications.") }
+        }
+    }
+    b.page = parse_rules(extra)?
+    let _ = parse_rules("${b.main_text}\n$extra")?
+    for a in b.page.apps {
+        if a.key_file != "${b.dir}/keys/${a.name}.key" || !url_ok(a.url,false) { fail invalid("Unexpected page app address or key path.") }
+        let key = checked_key(private_text(a.key_file,1,4096)?.trim())?
+        // A crash between two atomic renames must not send a replacement
+        // key to the old address. Check the seal before taking a snapshot.
+        for line in extra.split("\n") {
+            if line.starts_with("key_file = ${a.key_file} # ") && line.trim() != "key_file = ${a.key_file} # ${key_binding(a,key)}" { fail invalid("Key changed outside the settings page.") }
+        }
+        b.keys.push(key)
+    }
+    if !b.page.notify.kind.is_empty() {
+        if b.page.notify.url_file != "${b.dir}/keys/notify.url" { fail invalid("Unexpected notification path.") }
+        b.destination = private_text(b.page.notify.url_file,1,4096)?.trim().clone()
+        if !url_ok(b.destination,true) { fail invalid("Invalid notification address.") }
+    }
+    b
+}
+
+priv fn merged(b: Bundle) -> Rules fails { Problem } {
+    let text = page_text(b.page,b.keys)?
+    parse_rules("${b.main_text}\n$text") catch { Usage { message } => fail invalid(message) }
+}
+
+priv fn pin(mut files: Vec<std.os.Fd>, dir: str, text: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let temp = "$dir/.settings-${random_hex()?}"
+    let bad = Problem { message: "Cannot prepare private settings snapshot." }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp),.CreateNew,0o600) ?? fail bad
+    if (try std.sys.Fs.remove(temp)).is_err() || (try std.sys.Fs.write_all(fd,std.bytes.of_str(text))).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        fail bad
+    }
+    let path = "/proc/${std.sys.Process.pid()}/fd/${fd.borrow().raw_fd()}"
+    files.push(move fd)
+    path
+}
+
+priv fn pinned_rules(mut files: Vec<std.os.Fd>, b: Bundle, dir: str) -> Rules needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let page = b.page.clone()
+    for i in 0..page.apps.len() { page.apps[i].key_file = pin(mut files,dir,b.keys[i])? }
+    if !b.destination.is_empty() { page.notify.url_file = pin(mut files,dir,b.destination)? }
+    page
+}
+
+priv fn snapshot(mut files: Vec<std.os.Fd>, b: Bundle, dir: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Process } fails { Problem } {
+    let page = pinned_rules(mut files,b,dir)?
+    let text = page_text(page,b.keys)?
+    pin(mut files,dir,"${b.main_text}\n$text")?
 }
 
 /// An API key file holds the key alone, or is the app's own config.xml.
 priv fn read_key(path: str) -> str needs { std.sys.Fs } fails { Problem } {
     let text = std.sys.Fs.read_text(path) ?? fail Problem { message: "cannot read key file $path" }
+    key_text(text,path)?
+}
+
+priv fn key_text(text: str, path: str) -> str fails { Problem } {
     let key = text.trim().clone()
     if text.contains("<ApiKey>") {
         let i = text.find("<ApiKey>") ?? 0
