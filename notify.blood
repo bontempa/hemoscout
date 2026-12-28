@@ -1,0 +1,164 @@
+/// Only one-shot jobs send messages. Never propagate a destination or its reply.
+namespace hemoscout
+
+@derive(std.Json)
+struct Notice { event: str, title: str, lines: Vec<str>, at: u64, version: str }
+
+@derive(std.Json)
+struct NoticeEmbed { title: str, description: str }
+
+@derive(std.Json)
+struct NoticeMentions { parse: Vec<str> = [] }
+
+@derive(std.Json)
+struct DiscordNotice { embeds: Vec<NoticeEmbed>, allowed_mentions: NoticeMentions = NoticeMentions {} }
+
+/// Leave room for Discord escapes and keep the whole ntfy body under 4 KiB.
+priv fn notice_line(text: str, limit: u64) -> str {
+    let end = std.num.min(text.len(), limit)
+    while end > 0 && end < text.len() && text.byte(end) >= 128 && text.byte(end) < 192 { end -= 1 }
+    let line = tidy_line(text[0..end].clone()).trim().clone()
+    if end < text.len() { line.push("…") }
+    line
+}
+
+priv fn notice(event: str, title: str, lines: Vec<str>, at: u64) -> Notice {
+    let short: Vec<str> = []
+    for i in 0..std.num.min(lines.len(), 10) { short.push(notice_line(lines[i], 120)) }
+    if lines.len() > 10 { short.push("and ${lines.len() - 10} more") }
+    Notice { event: event.clone(), title: notice_line(title, 120), lines: short, at, version: VERSION }
+}
+
+priv fn discord_text(text: str) -> str {
+    let out = text.clone()
+    for mark in ["\\", "*", "_", "~", "`", "|", ">", "<", "[", "]", "(", ")", "#", "-", "+", ".", "!"] {
+        out = out.replace(mark, "\\$mark")
+    }
+    out
+}
+
+priv fn notice_body(n: Notice, discord: bool) -> str {
+    let body = ""
+    for line in n.lines {
+        if !body.is_empty() { body.push("\n") }
+        body.push(if discord { discord_text(line) } else { line.clone() })
+    }
+    if !discord { return body }
+    let embed = NoticeEmbed { title: discord_text(n.title), description: body }
+    std.json.encode(DiscordNotice { embeds: [embed] })
+}
+
+priv fn ntfy_title(title: str) -> str {
+    for i in 0..title.len() {
+        if title.byte(i) < 32 || title.byte(i) >= 127 {
+            let encoded = "=?UTF-8?B?"
+            let bytes = std.bytes.of_str(title)
+            std.enc.push_base64(mut encoded, bytes, bytes.len(), .Standard)
+            return "$encoded?="
+        }
+    }
+    title.clone()
+}
+
+priv fn send_notice(s: Notify, n: Notice) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    if s.kind.is_empty() { fail Problem { message: "notifications are not configured" } }
+    let raw = std.sys.Fs.read_text(s.url_file) ?? fail Problem { message: "cannot read notification address file" }
+    let url = raw.trim().clone()
+    if url.is_empty() || url.len() > 4096 { fail Problem { message: "invalid notification address" } }
+    let headers: Vec<str> = []
+    let body = ""
+    if s.kind == "ntfy" {
+        let alert = n.event == "problem" && !n.title.ends_with(" recovered")
+        headers.push("Content-Type: text/plain; charset=utf-8")
+        headers.push("Title: ${ntfy_title(n.title)}")
+        headers.push(if alert { "Priority: 4" } else { "Priority: 3" })
+        headers.push(if alert { "Tags: warning" } else if n.event == "review" { "Tags: eyes" } else { "Tags: white_check_mark" })
+        body = notice_body(n, false)
+    } else if s.kind == "discord" { body = notice_body(n, true) }
+    else if s.kind == "json" { body = std.json.encode(n) }
+    else { fail Problem { message: "unknown notification kind" } }
+    let _ = curl_call("POST", url, headers, body, 10, true) catch {
+        Problem { message, code, .. } => { fail Problem { message: "notification failed: $message", code } }
+    }
+}
+
+priv fn notify_test(r: Rules) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Problem } {
+    send_notice(r.notify, notice("test", "hemoscout test", ["Notifications are working."], now_seconds()))?
+}
+
+priv fn notify_event(r: Rules, dir: str, event: str, title: str, lines: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !r.notify.on.contains(event) || lines.is_empty() { return }
+    send_notice(r.notify, notice(event, title, lines, now_seconds())) ?? return
+}
+
+/// The existing job lock serializes updates. Reserve before sending, even on a lost reply.
+@derive(std.Json)
+struct NoticeState { pending: Vec<str> = [], open: Vec<str> = [], reviews: Vec<str> = [] }
+
+priv fn notice_state(dir: str) -> NoticeState needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let raw = tidy_text("$dir/notify.json", std.json.encode(NoticeState {}))?
+    std.json.decode<NoticeState>(raw) ?? fail Problem { message: "damaged notification state" }
+}
+
+priv fn notice_change(mut state: NoticeState, key: str, failed: bool, wait: bool) -> str {
+    if failed && state.open.contains(key) { return "" }
+    if failed && !state.pending.contains(key) && wait { state.pending.push(key.clone()); return "pending" }
+    let result = ""
+    let pending: Vec<str> = []
+    for k in state.pending { if k == key { result = "pending" } else { pending.push(k.clone()) } }
+    state.pending = move pending
+    if failed { state.open.push(key.clone()); return "failed" }
+    let active: Vec<str> = []
+    for k in state.open { if k == key { result = "recovered" } else { active.push(k.clone()) } }
+    state.open = move active
+    result
+}
+
+priv fn notify_problem(r: Rules, dir: str, key: str, failed: bool, wait: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !r.notify.on.contains("problem") { return }
+    let state = notice_state(dir) ?? return
+    let change = notice_change(mut state, key, failed, wait)
+    if change.is_empty() { return }
+    replace_file("$dir/notify.json", std.json.encode(state)) ?? return
+    if change == "pending" { return }
+    let line = if change == "recovered" { "The problem has cleared." } else if wait { "Two consecutive cycles failed. See Activity for details." } else { "See Activity for details." }
+    notify_event(r, dir, "problem", "$key $change", [line])
+}
+
+priv fn notify_reviews(r: Rules, dir: str, rows: Vec<ReviewItem>, active: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !r.notify.on.contains("review") { return }
+    let state = notice_state(dir) ?? return
+    let known = Set.new<str>()
+    for id in state.reviews { known.insert(id.clone()) }
+    let keys: Vec<str> = []
+    let lines: Vec<str> = []
+    for row in rows {
+        let id = digest(row.key)
+        if known.contains(id) { keys.push(id); continue }
+        if row.status != "pending" || !active.contains(row.key) { continue }
+        keys.push(id)
+        lines.push("${row.app} #${row.qid}: ${row.title}")
+    }
+    if keys == state.reviews { return }
+    state.reviews = move keys
+    replace_file("$dir/notify.json", std.json.encode(state)) ?? return
+    notify_event(r, dir, "review", "Downloads need review", lines)
+}
+
+/// Compare the previous durable snapshot before finish_observations replaces it.
+priv fn notify_imports(r: Rules, c: Cycle, a: App) -> Vec<str> needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    if !r.notify.on.contains("import") || !c.obs.writable || !c.obs.changed { return lines }
+    let raw = web_file("${c.dir}/outcomes-${a.name}.json", "[]") ?? return lines
+    let old = std.json.decode<Vec<Attempt>>(raw) ?? return lines
+    let known = Set.new<str>()
+    for row in old {
+        if !row.audio.tracks.is_empty() { known.insert("${row.at}:${row.kind}:${row.item}") }
+    }
+    for row in c.obs.rows {
+        if !row.imported || row.audio.tracks.is_empty() || known.contains("${row.at}:${row.kind}:${row.item}") { continue }
+        let what = if a.kind == "sonarr" { "episode" } else { "movie" }
+        lines.push("${a.name}: $what #${row.item} (${row.kind})")
+    }
+    lines
+}

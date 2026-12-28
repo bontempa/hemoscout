@@ -240,7 +240,7 @@ def main():
             print("not an executable file")
             return 1
         Case.binary = str(binary)
-        modules = [importlib.import_module(x) for x in ("cycle_test", "web_test", "tidy_test", "outcomes_test", "history_test")]
+        modules = [importlib.import_module(x) for x in ("cycle_test", "web_test", "tidy_test", "outcomes_test", "history_test", "notify_test")]
     expected = [name for mod in modules for name in inventory(mod)]
     report = Report()
     for mod in modules:
