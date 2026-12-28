@@ -194,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             _, app, api, ver, path = u.path.split("/", 4)
             a = self.server.apps[app]
-            if api != "api" or ver != ("v1" if app == "prowlarr" else "v3"):
+            if api != "api" or ver != ("v1" if app in ("prowlarr", "lidarr", "readarr") else "v3"):
                 raise KeyError("version")
             if self.headers.get("X-Api-Key") != self.server.key:
                 return self.send_error(401)
@@ -280,6 +280,14 @@ class Case(unittest.TestCase):
         self.url = f"http://{HOST}:{port}"
         self.r, self.s, self.p = Arr(), Arr(), Arr()
         srv.apps = dict(radarr=self.r, sonarr=self.s, prowlarr=self.p)
+        self.srv = srv
+        for kind in ("lidarr", "readarr", "whisparr", "whisparr3"):
+            srv.apps[kind] = Arr()
+        for kind, app in srv.apps.items():
+            status = app.data["system/status"]
+            status["appName"] = kind.rstrip("3").capitalize()
+            if kind.startswith("whisparr"):
+                status["version"] = "2.3" if kind == "whisparr" else "3.6"
         srv.key = self.key.read_text()
         srv.journal = self.state / "searches.jsonl"
         threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()

@@ -10,6 +10,8 @@ struct Cycle {
     obs: Observations = Observations {}
     book: Ledger = Ledger {}
     rule: TagRule = TagRule {}
+    seasons: Map<u64, bool> = Map.new()
+    touched: Set<u64> = Set.new()
     queue_loaded: bool = false
     queued: Set<u64> = Set.new()
     sent: Set<u64> = Set.new()
@@ -36,8 +38,8 @@ priv fn load_queue(a: App, key: str, mut ids: Set<u64>, mut obs: Observations) n
     let page: u64 = 1
     while page <= 10000 {
         let text = app_get(a, key, "/queue?page=$page&pageSize=100")?
-        observed_queue(mut obs, text, a.kind == "sonarr")
-        let total = queue_ids(text, a.kind == "sonarr", mut ids) ?? fail Problem { message: "invalid queue" }
+        if a.outcomes { observed_queue(mut obs, text, a.kind == "sonarr") }
+        let total = queue_ids(text, a.kind, mut ids) ?? fail Problem { message: "invalid queue" }
         if page * 100 >= total { return }
         page += 1
     }
@@ -56,9 +58,43 @@ priv fn record_skip(mut c: Cycle, item: Candidate, kind: str, why: Decision) {
     }
 }
 
-priv fn command_body(tv: bool, id: u64) -> str {
-    if tv { "{\"name\":\"EpisodeSearch\",\"episodeIds\":[$id]}" }
-    else { "{\"name\":\"MoviesSearch\",\"movieIds\":[$id]}" }
+priv fn command_body(kind: str, item: Candidate) -> str {
+    let id = item.id
+    if id >= 2147483648 {
+        if kind == "lidarr" { return "{\"name\":\"ArtistSearch\",\"artistId\":${item.series}}" }
+        if kind == "readarr" { return "{\"name\":\"AuthorSearch\",\"authorId\":${item.series}}" }
+        return "{\"name\":\"SeasonSearch\",\"seriesId\":${item.series},\"seasonNumber\":${item.season}}"
+    }
+    match kind {
+        "sonarr" | "whisparr" => "{\"name\":\"EpisodeSearch\",\"episodeIds\":[$id]}",
+        "lidarr" => "{\"name\":\"AlbumSearch\",\"albumIds\":[$id]}",
+        "readarr" => "{\"name\":\"BookSearch\",\"bookIds\":[$id]}",
+        _ => "{\"name\":\"MoviesSearch\",\"movieIds\":[$id]}"
+    }
+}
+
+/// Wanted pages omit future episodes. Only a full season can establish that it has aired.
+priv fn aired(text: str, season: u64, now: u64) -> bool fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let rows = std.json.Cursor.new(bytes)
+    let found = false
+    while rows.next_elem()? is .Some(row) {
+        if row.field("seasonNumber")?.as_u64()? != season || !row.bool_or("monitored", true)? { continue }
+        let date = row.str_or("airDateUtc", "")?
+        if date.is_empty() { date = row.str_or("releaseDate", "")? }
+        if date.is_empty() || release_time(date) > now { return false }
+        found = true
+    }
+    found
+}
+
+priv fn whole_group(mut c: Cycle, a: App, key: str, item: Candidate, group: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    if !episodic(a.kind) { return true }
+    if c.seasons.get_cloned(group) is .Some(done) { return done }
+    let text = app_get(a, key, "/episode?seriesId=${item.series}&seasonNumber=${item.season}")?
+    let done = aired(text, item.season, now_seconds()) ?? false
+    c.seasons.insert(group, done)
+    done
 }
 
 priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
@@ -72,7 +108,7 @@ priv fn dispatch(mut c: Cycle, a: App, key: str, item: Candidate, kind: str) nee
         cycle_event(c, kind, "would-search", item, "")?
         return
     }
-    let body = command_body(a.kind == "sonarr", item.id)
+    let body = command_body(a.kind, item)
     if c.obs.writable {
         c.obs.rows.push(Attempt { at: s.at, item: item.id, series: item.series, kind: kind.clone() })
         c.obs.changed = true
@@ -98,6 +134,7 @@ struct Budget {
     hour: u64
     sent: u64 = 0
     seen: Set<u64> = Set.new()
+    groups: Set<u64> = Set.new()
     cooldown: u64 = 0
     eligible: u64 = 0
     ready: u64 = 0
@@ -106,12 +143,37 @@ struct Budget {
 
 priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<Candidate>) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let order = if a.random && c.obs.good.len() > 0 { prioritized(c.obs, budget.kind, items) } else { items.clone() }
-    for item in order {
+    for row in order {
+        let item = row.clone()
         if budget.seen.contains(item.id) { continue }
         budget.seen.insert(item.id)
         if budget.kind == "upgrade" && c.unmet.contains(item.id) { continue }
         if c.sent.contains(item.id) { continue }
+        let group = if episodic(a.kind) && item.season == 0 { 0 } else { group_id(item.series, item.season) }
         let last = latest_search(c.book, a, budget.kind, item.id)
+        if group > 0 {
+            let at = latest_search(c.book, a, budget.kind, group)
+            if (at ?? 0) > (last ?? 0) { last = at }
+            if budget.pass.group && tags_allow(c.rule, item.tags) {
+                let release = release_time(item.date)
+                let future = release > now_seconds() || (episodic(a.kind) && item.date.is_empty())
+                if future { record_skip(mut c, item, budget.kind, Decision { reason: "unreleased", until: release }); continue }
+                if c.sent.contains(group) || budget.groups.contains(group) { continue }
+                // A reserved group is already one waiting candidate. No need to re-fetch its episodes.
+                let cooling = at.is_some() && recent(at ?? 0, now_seconds(), budget.pass.cooldown_days * 86400)
+                if cooling || whole_group(mut c, a, key, item, group)? {
+                    if c.touched.contains(group) { continue }
+                    if budget.kind == "missing" && release > 0 && release + a.grace_hours * 3600 > now_seconds() {
+                        record_skip(mut c, item, budget.kind, Decision { reason: "grace", until: release + a.grace_hours * 3600 }); continue
+                    }
+                    budget.groups.insert(group)
+                    item.id = group
+                    item.label = if episodic(a.kind) { "${item.parent} S${item.season}" } else { item.parent.clone() }
+                    item.date = ""
+                    last = at
+                }
+            } else if c.sent.contains(group) { continue }
+        }
         let why = decide(a, c.rule, item, budget.kind, budget.pass, now_seconds(), last, budget.hour, budget.sent)
         if !why.reason.is_empty() {
             if why.reason == "cooldown" { budget.cooldown += 1 }
@@ -126,7 +188,7 @@ priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<
                 cycle_event(c, "cycle", "info", Candidate { id: 0 }, "download queue unreadable")?
             }
         }
-        if c.queued.contains(item.id) { record_skip(mut c, item, budget.kind, Decision { reason: "in queue" }); continue }
+        if c.queued.contains(item.id) || c.queued.contains(row.id) { record_skip(mut c, item, budget.kind, Decision { reason: "in queue" }); continue }
         if c.obs.hold.contains("${budget.kind}:${item.id}") {
             let until = extension(a, budget, item, last ?? 0, now_seconds())
             if until > 0 {
@@ -143,6 +205,7 @@ priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<
             }
         }
         dispatch(mut c, a, key, item, budget.kind)?
+        if group > 0 { c.touched.insert(group) }
         budget.hour += 1
         budget.sent += 1
     }
@@ -202,6 +265,11 @@ priv fn print_status(o: Options, r: Rules) -> u8 needs { std.sys.Fs, std.sys.Std
 
 priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } fails { Usage, Problem, std.sys.IoError } {
     let a = configured_app(r, o.args[0])?
+    if a.kind != "radarr" && a.kind != "sonarr" {
+        a.outcomes = false
+        a.adaptive = false
+        a.upgrade.on = false
+    }
     state_dir(o.state)?
     let lock = take_lock(o.state, 60)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -211,7 +279,7 @@ priv fn run_cycle(o: Options, r: Rules) -> u8 needs { std.os.Libc, std.sys.Net, 
     let start = now_seconds()
     let status = AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live, paused }
     let c = Cycle { dir: o.state.clone(), trigger: if o.scheduled { "scheduled" } else { "manual" }, id: "${a.name}-${std.time.wall_ns()}", dry: o.dry, status }
-    c.status.results = Results { note: "Outcomes not evaluated this run", enabled: a.outcomes, adaptive: a.adaptive, probing: !a.library_root.is_empty() }
+    if a.outcomes { c.status.results = Results { note: "Outcomes not evaluated this run", enabled: true, adaptive: a.adaptive, probing: !a.library_root.is_empty() } }
     let rng = std.rand.seeded(std.rand.below(4294967296) ?? start)
     try {
         c.book = read_ledger(c.dir, start)?
@@ -244,10 +312,15 @@ priv fn fetch_items(a: App, key: str, path: str, mode: str, series: Candidate) -
 }
 
 priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
-    let tv = a.kind == "sonarr"
-    let sort = if tv { "includeSeries=true&sortKey=episodes.airDateUtc" } else { "sortKey=movieMetadata.sortTitle" }
+    let mode = match a.kind { "sonarr" | "whisparr" => "tv", "lidarr" | "readarr" => a.kind.clone(), _ => "wanted" }
+    let sort = match mode {
+        "tv" => "includeSeries=true&sortKey=episodes.airDateUtc",
+        "lidarr" => "includeArtist=true&sortKey=albums.title",
+        "readarr" => "includeAuthor=true&sortKey=books.title",
+        _ => "sortKey=movieMetadata.sortTitle"
+    }
     let path = "/wanted/$kind?page=$page&pageSize=50&monitored=true&sortDirection=ascending&$sort"
-    fetch_items(a, key, path, if tv { "tv" } else { "wanted" }, Candidate { id: 0 })?
+    fetch_items(a, key, path, mode, Candidate { id: 0 })?
 }
 
 priv fn exhausted(b: Budget) -> bool { b.sent >= b.pass.batch || (b.pass.cap > 0 && b.hour >= b.pass.cap) }
@@ -349,6 +422,12 @@ priv fn queue_size(a: App, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, s
     count.as_u64() ?? fail Problem { message: "queue unreadable" }
 }
 
+priv fn pass_tags(mut c: Cycle, tags: str, a: App, pass: Pass) needs { std.sys.Random, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let unknown: Vec<str> = []
+    c.rule = tag_rules(tags, a, pass, mut unknown) ?? fail Problem { message: "invalid tags" }
+    if !unknown.is_empty() { cycle_event(c, "cycle", "info", Candidate { id: 0 }, "unknown tags: ${std.json.encode(unknown)}")? }
+}
+
 priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rng) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if scheduled && !a.hours.is_empty() {
         let wall = std.sys.Clock.wall()
@@ -356,21 +435,34 @@ priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rn
         if !within_hours(a.hours, (secs.to_u64() / 60) % 1440) { c.skipped = "outside search hours"; return }
     }
     let key = read_key(a.key_file)?
-    let bytes = std.bytes.of_str(app_get(a, key, "/system/status")?)
+    let status = app_get(a, key, "/system/status")?
+    let bytes = std.bytes.of_str(status)
     let system = std.json.Cursor.new(bytes)
+    if (system.opt_field("appName") ?? .None) is .Some(_) {
+        let _ = app_identity(a.kind, status)?
+    }
     c.status.version = system.str_or("version", "") ?? fail Problem { message: "invalid system status" }
+    if c.status.version.contains(key) { c.status.version = ""; fail Problem { message: "invalid system status" } }
     if a.queue_limit > 0 {
         let n = queue_size(a, key) ?? 0
         if n >= a.queue_limit { c.skipped = "download queue $n/${a.queue_limit}"; return }
     }
-    if !a.only_tags.is_empty() || !a.skip_tags.is_empty() {
-        let unknown: Vec<str> = []
-        c.rule = tag_rules(app_get(a, key, "/tag")?, a, mut unknown) ?? fail Problem { message: "invalid tags" }
-        if !unknown.is_empty() { cycle_event(c, "cycle", "info", Candidate { id: 0 }, "unknown tags: ${std.json.encode(unknown)}")? }
+    let tags = "[]"
+    if !a.only_tags.is_empty() || !a.skip_tags.is_empty() || (a.missing.on && !a.missing.skip_tags.is_empty()) || (a.cutoff.on && !a.cutoff.skip_tags.is_empty()) || (a.upgrade.on && !a.upgrade.skip_tags.is_empty()) {
+        tags = app_get(a, key, "/tag")?
     }
-    observe(mut c, a, key)
-    wanted_pass(mut c, a, key, a.missing, "missing", mut rng)?
-    wanted_pass(mut c, a, key, a.cutoff, "cutoff", mut rng)?
-    upgrade_pass(mut c, a, key, mut rng)?
+    if a.outcomes { observe(mut c, a, key) }
+    if a.missing.on {
+        pass_tags(mut c, tags, a, a.missing)?
+        wanted_pass(mut c, a, key, a.missing, "missing", mut rng)?
+    }
+    if a.cutoff.on {
+        pass_tags(mut c, tags, a, a.cutoff)?
+        wanted_pass(mut c, a, key, a.cutoff, "cutoff", mut rng)?
+    }
+    if a.upgrade.on {
+        pass_tags(mut c, tags, a, a.upgrade)?
+        upgrade_pass(mut c, a, key, mut rng)?
+    }
     if c.failed > 0 { fail Problem { message: "${c.failed} search commands failed" } }
 }

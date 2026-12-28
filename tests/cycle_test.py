@@ -583,3 +583,144 @@ class Cycle(Case):
                 break
         self.assertGreater(len(starts), 1, "first page never varies")
         self.commands([])
+
+
+class MoreApps(Case):
+    def test_hostname_recovery(self):
+        self.r.data[M] = [movie(4)]
+        with reserve() as sock:
+            self.configure(url=f"http://localhost:{sock.getsockname()[1]}/radarr")
+            self.cli("run", "radarr", code=1)
+            self.assertIn("connection refused", self.read("status-radarr.json")["error"])
+            self.assertEqual(self.ledger(), [])
+        self.configure(url=f"http://localhost:{self.port}/radarr")
+        self.cli("run", "radarr")
+        self.commands([4])
+
+    def test_tls_and_auth(self):
+        import shutil
+        import ssl
+        import subprocess
+
+        cert, key = self.root / "cert.pem", self.root / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-keyout", key, "-out", cert],
+                       check=True, capture_output=True)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        self.srv.socket = ctx.wrap_socket(self.srv.socket, server_side=True)
+        (self.root / "curl").symlink_to(shutil.which("curl"))
+        self.r.data[M] = [movie(1)]
+        url = self.url.replace("http:", "https:") + "/radarr"
+        self.configure(url=url)
+        self.cli("run", "radarr", code=1)
+        self.assertIn("certificate", self.read("status-radarr.json")["error"])
+        self.assertFalse(self.ledger())
+        self.configure(url=url, verify_tls="no")
+        self.r.fault["system/status"] = [401, None]
+        self.cli("run", "radarr", code=1)
+        self.assertEqual(self.read("status-radarr.json")["error"], "API key refused")
+        self.cli("run", "radarr")
+        self.commands([1])
+
+    def test_albums_and_books(self):
+        for kind, parent, item in [("lidarr", "artist", "album"), ("readarr", "author", "book")]:
+            a = self.srv.apps[kind]
+            a.data["tag"] = [dict(id=6, label="skip")]
+
+            def row(i, owner, tags=(), future=False):
+                return dict(id=i, title=f"Title {i}", monitored=True,
+                            releaseDate="2099-01-01" if future else "2000-01-01",
+                            **{parent + "Id": owner, parent: {parent + "Name": f"Name {owner}", "tags": tags}})
+
+            a.data[M] = [row(1, 1), row(2, 1), row(3, 3, [6]), row(4, 4, future=True)]
+            a.data[C] = [row(5, 3, [6]), row(6, 6)]
+            a.data["queue"] = [{item + "Id": 6}]
+            self.configure(kind, missing_group="yes", missing_skip_tags="skip", cutoff="yes",
+                           cutoff_batch=4, cutoff_per_hour=4)
+            self.cli("run", kind)
+            self.assertEqual([w[3] for w in a.writes], [
+                {"name": parent.capitalize() + "Search", parent + "Id": 1},
+                {"name": item.capitalize() + "Search", item + "Ids": [5]}])
+            for path in (M, C):
+                q, = calls(a, path)
+                self.assertEqual(q["sortKey"], item + "s.title")
+                self.assertEqual(q["include" + parent.capitalize()], "true")
+            status = self.read(f"status-{kind}.json")
+            self.assertEqual((status["missing"], status["cutoff"], status["unreleased"]), (4, 2, 1))
+            self.assertEqual([p["inspected"] for p in status["coverage"]], [4, 2])
+            self.assertFalse(status["results"]["enabled"] or status["results"]["adaptive"])
+            self.assertFalse(calls(a, "history"))
+            self.assertEqual([e["label"] for e in self.lines() if e["app"] == kind and e["action"] == "searched"],
+                             ["Name 1", "Name 3 - Title 5"])
+            self.configure(kind, missing_skip_tags="skip", extra=f"[tidy queue]\napps = {kind}\n")
+            self.cli("run", kind)
+            self.assertEqual(self.read(f"status-{kind}.json")["waiting"], 2)
+            count = len(a.calls)
+            self.cli("tidy", "queue")
+            self.assertEqual(len(a.calls), count)
+            self.assertEqual(len(a.writes), 2)
+
+    def test_season_and_ongoing_fallback(self):
+        for kind in ("sonarr", "whisparr"):
+            a = self.srv.apps[kind]
+            a.data[M] = [episode(1, seasonNumber=0), episode(2), episode(3), episode(4, 2), episode(5, 2)]
+            a.data["episode"] = a.data[M] + [episode(6, 2, airDateUtc=stamp(now() + 3600)),
+                                             episode(7, monitored=False, airDateUtc=stamp(now() + 3600))]
+            self.configure(kind, missing_group="yes", missing_per_hour=3, missing_batch=5)
+            self.cli("run", kind)
+            self.assertEqual([w[3] for w in a.writes], [
+                dict(name="SeasonSearch", seriesId=1, seasonNumber=1),
+                dict(name="EpisodeSearch", episodeIds=[4]), dict(name="EpisodeSearch", episodeIds=[5])])
+            self.assertEqual(len(calls(a, "episode")), 2)
+            self.assertEqual(len([s for s in self.ledger() if s["app"] == kind]), 3)
+            self.cli("run", kind)
+            self.assertEqual(len(a.writes), 3)
+            self.configure(kind, missing_batch=5, missing_per_hour=5)
+            self.cli("run", kind)
+            self.assertEqual(self.read(f"status-{kind}.json")["waiting"], 4)
+            self.assertEqual(len(a.writes), 3)
+
+    def test_movie_variant_and_pass_tags(self):
+        a = self.srv.apps["whisparr3"]
+        a.data[M] = [movie(1, tags=[1]), movie(2)]
+        a.data[C] = [movie(3, tags=[1]), movie(4, tags=[2])]
+        a.data["tag"] = [dict(id=1, label="one"), dict(id=2, label="two")]
+        self.configure("whisparr3", missing_skip_tags="one", cutoff="yes", cutoff_skip_tags="two")
+        self.cli("run", "whisparr3")
+        self.assertEqual([w[3] for w in a.writes], [dict(name="MoviesSearch", movieIds=[i]) for i in (2, 3)])
+
+    def test_wrong_whisparr_generation_stops_before_search(self):
+        a = self.srv.apps["whisparr3"]
+        a.data[M] = [movie(1)]
+        a.data["system/status"]["version"] = "2.3.1"
+        self.configure("whisparr3")
+        self.cli("run", "whisparr3", code=1)
+        self.assertIn("Whisparr v3", self.read("status-whisparr3.json")["error"])
+        self.assertFalse(self.ledger())
+        self.assertFalse(a.writes)
+
+    def test_cutoff_season_preview_and_pass_tags(self):
+        self.s.data["tag"] = [dict(id=1, label="leave")]
+        self.s.data[C] = [episode(1, series=series(1, tags=[1])), episode(2, 2), episode(3, 2)]
+        self.s.data["episode"] = self.s.data[C]
+        options = dict(missing="no", cutoff="yes", cutoff_group="yes", cutoff_skip_tags="leave")
+        self.configure("sonarr", live="no", **options)
+        self.cli("run", "sonarr")
+        preview, = self.ledger()
+        self.assertFalse(preview["live"])
+        self.assertGreater(preview["item"], 2**31 - 1)
+        self.assertEqual(self.s.writes, [])
+        self.configure("sonarr", **options)
+        self.cli("run", "sonarr")
+        self.cli("run", "sonarr")
+        self.assertEqual([w[3] for w in self.s.writes], [dict(name="SeasonSearch", seriesId=2, seasonNumber=1)])
+        self.assertEqual(self.read("status-sonarr.json")["waiting"], 1)
+        self.assertEqual(len(self.ledger()), 2)
+
+    def test_upgrade_skip_tags(self):
+        self.r.data["tag"] = [dict(id=1, label="leave")]
+        self.r.data["movie"] = [movie(1, hasFile=True, tags=[1]), movie(2, hasFile=True)]
+        self.configure(missing="no", upgrade="yes", upgrade_skip_tags="leave")
+        self.cli("run", "radarr")
+        self.commands([2])

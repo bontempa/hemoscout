@@ -138,9 +138,10 @@ priv fn tidy_apps(r: Rules, job: str) -> Vec<App> fails { Usage } {
     let names = words(selected)
     if !selected.is_empty() && names.is_empty() { fail Usage { message: "empty app list" } }
     let p = words(tidy_setting(r, job, "prowlarr", ""))
+    let ignored = Set.new<str>()
     for a in r.apps {
         if !p.is_empty() && names.is_empty() { continue }
-        if job == "lists" && a.kind != "radarr" { continue }
+        if a.kind != "radarr" && (job == "lists" || a.kind != "sonarr") { ignored.insert(a.name.clone()); continue }
         if names.is_empty() || names.contains(a.name.clone()) { apps.push(a.clone()) }
     }
     if !p.is_empty() {
@@ -151,10 +152,11 @@ priv fn tidy_apps(r: Rules, job: str) -> Vec<App> fails { Usage } {
         apps.push(App { name: "prowlarr", kind: "prowlarr", url, key_file: p[1].clone() })
     }
     for name in names {
-        let found = false
+        let found = ignored.contains(name)
         for a in apps { if a.name == name { found = true } }
         if !found { fail Usage { message: "unknown or incompatible app $name for tidy $job" } }
     }
+    if apps.is_empty() && ignored.len() > 0 { return apps }
     if apps.is_empty() { fail Usage { message: "no apps for tidy $job" } }
     if job == "lists" && tidy_setting(r, job, "tag", "").is_empty() { fail Usage { message: "tidy lists needs tag" } }
     apps

@@ -1,6 +1,28 @@
 namespace hemoscout
 
 test "single item search commands" {
-    assert command_body(true, 7) == "{\"name\":\"EpisodeSearch\",\"episodeIds\":[7]}"
-    assert command_body(false, 19) == "{\"name\":\"MoviesSearch\",\"movieIds\":[19]}"
+    assert command_body("sonarr", Candidate { id: 7 }) == "{\"name\":\"EpisodeSearch\",\"episodeIds\":[7]}"
+    assert command_body("radarr", Candidate { id: 19 }) == "{\"name\":\"MoviesSearch\",\"movieIds\":[19]}"
+}
+
+test "identity requires a matching app and Whisparr generation" {
+    let status = r#"{"appName":"Whisparr","version":"3.6.5.1"}"#
+    assert app_identity("whisparr3", status)? == "Whisparr 3.6.5.1"
+    assert (try app_identity("whisparr", status)).is_err()
+    assert (try app_identity("sonarr", status)).is_err()
+    assert (try app_identity("radarr", "{}")).is_err()
+    assert app_identity("radarr", r#"{"appName":"Radarr","version":"6.0"}"#)? == "Radarr 6.0"
+}
+
+test "group keys are disjoint from items and other seasons" {
+    assert group_id(1, 0) > 2147483647
+    assert group_id(1, 2147483647) < group_id(2, 0)
+    assert group_id(2147483647, 2147483647) < std.u64.MAX
+    assert group_id(2147483648, 1) == 0
+}
+
+test "unknown dates and missing seasons do not establish a complete season" {
+    assert !aired("[]", 1, 100)?
+    assert !aired(r#"[{"seasonNumber":1}]"#, 1, 100)?
+    assert aired(r#"[{"seasonNumber":1,"releaseDate":"1970-01-01"},{"seasonNumber":1,"monitored":false}]"#, 1, 100)?
 }

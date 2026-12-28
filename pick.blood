@@ -4,6 +4,8 @@ namespace hemoscout
 struct Candidate {
     id: u64
     series: u64 = 0
+    season: u64 = 0
+    parent: str = ""
     label: str = ""
     tags: Vec<u64> = []
     date: str = ""
@@ -30,6 +32,15 @@ struct Decision {
     reason: str = ""
     until: u64 = 0
 }
+
+/// Arr IDs and season numbers are nonnegative Int32. Legacy item IDs stay unchanged.
+/// Above them pack two 31-bit fields: parent ID, then season (zero for artist/author).
+priv fn group_id(parent: u64, season: u64) -> u64 {
+    if parent == 0 || parent >= 2147483648 || season >= 2147483648 { return 0 }
+    parent * 2147483648 + season
+}
+
+priv fn episodic(kind: str) -> bool { kind == "sonarr" || kind == "whisparr" }
 
 priv fn tags_allow(rule: TagRule, tags: Vec<u64>) -> bool {
     let allowed = !rule.required
