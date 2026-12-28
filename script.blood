@@ -6,10 +6,9 @@ const $=s=>document.querySelector(s), all=s=>[...document.querySelectorAll(s)];
 const fmt=new Intl.NumberFormat(), num=x=>fmt.format(x), clock=new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-digit'});
 const date=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
 const when=t=>t?date.format(t*1000):'—';
-const text=(node,value)=>{if(node.textContent!==String(value)) node.textContent=value};
+const text=Hemo.put;
 function add(parent,tag,value,cls=''){
-  const el=document.createElement(tag);el.className=cls;
-  if(value!=null) text(el,value);parent.append(el);return el;
+  const el=Hemo.el(tag,value,cls);parent.append(el);return el;
 }
 const keys=new WeakMap();
 function stable(node,data,render){
@@ -18,24 +17,25 @@ function stable(node,data,render){
   const frag=document.createDocumentFragment();render(frag);
   node.replaceChildren(frag);keys.set(node,key);
 }
-const root=document.documentElement;
-$('.brand img').src=$('link[rel=icon]').href;
-function theme(light){
-  root.classList.toggle('light',light);$('#theme').setAttribute('aria-pressed',light);
-  $('meta[name=theme-color]').content=light?'#f4f5f9':'#0d0f14';
-}
-theme(localStorage.theme?localStorage.theme==='light':matchMedia('(prefers-color-scheme: light)').matches);
-$('#theme').onclick=()=>{theme(!root.classList.contains('light'));localStorage.theme=root.className||'dark'};
+$('.hc-brand img').src=$('link[rel=icon]').href;
+Hemo.theme($('#theme'));
+Hemo.tool($('#out'),'logout','Sign out');
+Hemo.searchKey($('#title'));
+const views=Hemo.nav($('#views'),[
+  {id:'overview',title:'Overview'},{id:'activity',title:'Activity'},{id:'waiting',title:'Waiting'},
+  {id:'review',title:'Needs you'},{id:'settings',title:'Settings'}
+]);
+views.show('review',false);
 $('#skip').onclick=e=>{e.preventDefault();$('main').focus()};
 let online=false,tab='overview',run=false,serial=0,paging=0,lastPage=null,lastData=null;
 let session={},settings=null;
 const auth=$('#auth'),dialog=$('dialog'),editor=$('#editor'),fields=$('#fields'),commands=$('#commands');
 function display(signed){
-  online=signed;auth.hidden=signed;
+  online=signed;auth.hidden=signed;$('#sync').hidden=!signed;
   for(const node of [$('#dashboard'),$('nav'),$('#out')])node.hidden=!signed;
   if(!signed){
     serial++;dialog.close();clearEditor();settings=lastData=null;clearPages();
-    text($('#sync'),'');text($('#notice'),'');auth.reset();
+    text($('#notice'),'');auth.reset();
   }
 }
 async function api(path,body){
@@ -65,6 +65,7 @@ function credential(){
 }
 $('#method').onchange=credential;
 async function discover(){
+  $('#sync').hidden=false;Hemo.status($('#sync'),'connecting');
   try{
     session=await api('api/session');
     if(session.signed_in&&!session.setup){online=true;return refresh()}
@@ -78,39 +79,43 @@ async function discover(){
     $('#repeat').required=session.setup;$('#repeat').parentNode.hidden=!session.setup;
     $('#secret').parentNode.hidden=$('#auth button').hidden=!methods.length;
     text($('#auth button'),session.setup?'Create password':'Sign in');
-  }catch(e){text($('#notice'),'Cannot check your session. Retrying…');setTimeout(discover,5000)}
+  }catch(e){Hemo.status($('#sync'),'offline');text($('#notice'),'Cannot check your session. Retrying…');setTimeout(discover,5000)}
 }
 auth.onsubmit=async e=>{
-  e.preventDefault();const b=$('#auth button'),label=b.textContent,value=$('#secret').value;
+  e.preventDefault();const b=$('#auth button');if(b.disabled)return;const label=b.textContent,value=$('#secret').value;
   if(session.setup&&value!==$('#repeat').value){text($('#error'),'Passwords do not match.');$('#repeat').focus();return}
   b.disabled=true;text(b,'Signing in…');
   try{
     await api(session.setup?'setup':'login',$('#method').value==='token'?{token:value.trim()}:{password:value});
-    auth.reset();text($('#error'),'');await discover();if(online)$('nav a[aria-current]')?.focus();
+    auth.reset();text($('#error'),'');await discover();if(online)$('#views > a[aria-current]')?.focus();
   }catch(err){text($('#error'),err.message);$('#secret').focus()}finally{b.disabled=false;text(b,label)}
 };
-$('#out').onclick=async()=>{try{await api('logout',{});display(false);await discover()}catch(e){if(online)text($('#notice'),e.message)}};
+$('#out').onclick=async e=>{
+  const b=e.currentTarget;if(b.disabled)return;b.disabled=true;
+  try{await api('logout',{});display(false);await discover()}
+  catch(e){if(online)text($('#notice'),e.message)}finally{b.disabled=false}
+};
 // Keep the editor outside the polling dashboard. Closing drops all secret fields.
 let revision=0,dirty=false,busy=false;
 function button(parent,label,action,cls=''){
   const b=add(parent,'button',label,cls);b.type=action?'button':'submit';b.onclick=action;return b;
 }
 function field(parent,name,label,value='',help='',type='text',placeholder=''){
-  const wrap=add(parent,'label'),title=add(wrap,'span',label),select=typeof type==='object';
+  const wrap=add(parent,'label',null,type==='radio'?'':'hc-field'),title=add(wrap,'span',label),select=typeof type==='object';
   const input=add(wrap,select?'select':'input');input.name=name;
   if(select){for(const [k,v] of Object.entries(type))input.add(new Option(v,k))}
   else{input.type=type;input.placeholder=placeholder;input.spellcheck=false;input.autocapitalize='none'}
-  if(type==='checkbox'){input.checked=!!value;wrap.className='check';wrap.prepend(input)}
+  if(type==='checkbox'){input.checked=!!value;wrap.className='hc-field check';wrap.prepend(input)}
   else input.value=Array.isArray(value)?value.join(', '):value??'';
   if(type==='radio')wrap.prepend(input);
   if(help){
-    const hint=add(wrap,'span',help,'help');hint.id='help-'+name;
+    const hint=add(wrap,'small',help);hint.id='help-'+name;
     title.id='title-'+name;input.setAttribute('aria-labelledby',title.id);input.setAttribute('aria-describedby',hint.id);
   }
   return input;
 }
 function feedback(message,error=false){
-  const p=$('#feedback');text(p,message);p.classList.toggle('problem',error);
+  const p=$('#feedback');text(p,message);p.classList.toggle('hc-info',!error);
   if(error)p.focus();
 }
 function clearEditor(){
@@ -118,7 +123,17 @@ function clearEditor(){
   editor.onsubmit=editor.oninput=null;$('#cancel').disabled=false;
 }
 function closeEditor(){dialog.close();clearEditor()}
-function cancel(){if(!busy&&(!dirty||confirm('Discard your unsaved changes?')))closeEditor()}
+// Keep the editor open under the question; ignore stale answers after session changes.
+let asking=false;
+async function ask(options){
+  if(asking||busy)return false;
+  const id=revision;asking=true;
+  try{return await Hemo.confirm(options)&&id===revision}finally{asking=false}
+}
+async function cancel(){
+  if(busy||asking)return;
+  if(!dirty||await ask({title:'Discard changes to “'+$('#editing').textContent+'”?',accept:'Discard'}))closeEditor();
+}
 $('#cancel').onclick=cancel;dialog.oncancel=e=>{e.preventDefault();cancel()};
 window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
 function begin(title){
@@ -128,7 +143,7 @@ function begin(title){
 }
 function show(){dialog.showModal();dialog.scrollTop=0}
 async function task(label,work){
-  if(busy)return;
+  if(busy||asking)return;
   const id=revision;busy=true;feedback(label);
   for(const node of all('#editor button'))node.disabled=true;
   fields.inert=true;
@@ -140,11 +155,13 @@ function send(path,body){
     await api('api/settings/'+path,body);
     if(id!==revision)return;
     closeEditor();await refresh();
-    if(online){text($('#saved'),'Changes saved.');setTimeout(()=>text($('#saved'),''),4000);if(document.activeElement===document.body)$('main').focus()}
+    if(online){Hemo.toast('Changes saved.');if(document.activeElement===document.body)$('main').focus()}
   });
 }
-function remove(path,message){
-  button(commands,'Delete',()=>{if(confirm(message))send(path+'/delete',{})},'danger');
+function remove(path,title,note){
+  button(commands,'Delete',async()=>{
+    if(await ask({title,note,accept:'Delete',danger:true}))await send(path+'/delete',{});
+  },'hc-danger');
 }
 function test(path,body){
   return task('Testing…',async id=>{
@@ -153,7 +170,7 @@ function test(path,body){
       await new Promise(done=>setTimeout(done,500));
       const result=await api('api/settings/test');
       if(id!==revision)return;
-      if(!result.running){feedback(result.message,!result.ok);$('#feedback').scrollIntoView({block:'nearest'});return}
+      if(!result.running){feedback('');if(result.ok)Hemo.toast(result.message);else feedback(result.message,true);return}
     }
     if(id===revision)feedback('Test timed out. Try again.',true);
   });
@@ -216,7 +233,7 @@ function appEditor(a={}){
   const pair=add(fields,'div',null,'pair');
   const type=field(pair,'type','App type',a.type||'radarr','',kinds);
   const name=field(pair,'name','Name',a.name,'Use a–z, 0–9 and hyphens.','text','cinema');
-  name.required=true;name.readOnly=!!a.name;name.maxLength=32;name.pattern='[-a-z0-9]+';
+  name.required=true;name.readOnly=!!a.name;name.maxLength=32;name.pattern='[a-z0-9\\-]+';
   const url=field(fields,'url','Address',a.url,'Use the address reachable from hemoscout.','url');url.required=true;
   const key=field(fields,'key','API key','','In your app, open Settings → General.','password');
   const tls=field(fields,'verify_tls','Verify TLS certificate',a.verify_tls??true,'','checkbox');
@@ -225,7 +242,7 @@ function appEditor(a={}){
   const preview=field(choices,'live','Preview only','false','','radio');
   const live=field(choices,'live','Send searches','true','','radio');
   preview.checked=!a.live;live.checked=!!a.live;
-  const hint=add(fields,'p',null,'mode');hint.setAttribute('aria-live','polite');
+  const hint=add(fields,'p',null,'hc-note hc-warn');hint.setAttribute('aria-live','polite');
   limits(fields,a);
   function update(){
     const kind=type.value;
@@ -242,8 +259,8 @@ function appEditor(a={}){
     if(key.value.trim())body.key=key.value.trim();else body.name=a.name;
     test('test',body);
   });
-  button(commands,'Save app',null,'primary');
-  if(a.name)remove('apps/'+a.name,'Delete '+a.name+' from hemoscout and stop its scheduled searches?');
+  button(commands,'Save app',null,'hc-primary');
+  if(a.name)remove('apps/'+a.name,'Delete '+a.name+'?','This stops its scheduled searches and removes it from hemoscout.');
   editor.onsubmit=e=>{
     e.preventDefault();const body=appBody(editor.elements);body.live=live.checked;
     if(!a.name&&settings.apps.some(x=>x.name===body.name)){feedback('That name is in use. Choose another.',true);name.focus();return}
@@ -268,8 +285,8 @@ function notifyEditor(n){
     if(!body.on.length){feedback('Choose at least one event.',true);return}
     if(check)test('notify/test',body);else send('notify',body);
   }
-  button(commands,'Send test',()=>submit(true));button(commands,'Save notifications',null,'primary');
-  if(n.managed==='page')remove('notify','Remove the saved address and stop all notifications?');
+  button(commands,'Send test',()=>submit(true));button(commands,'Save notifications',null,'hc-primary');
+  if(n.managed==='page')remove('notify','Delete notification settings?','This removes the saved address and stops all notifications.');
   editor.onsubmit=e=>{e.preventDefault();submit(false)};show();
 }
 function passwordEditor(){
@@ -277,15 +294,17 @@ function passwordEditor(){
   const old=field(fields,'old','Current password','','','password');old.autocomplete='current-password';old.required=true;
   const next=field(fields,'new','New password','','At least 10 characters.','password');next.required=true;next.minLength=10;next.autocomplete='new-password';
   const repeat=field(fields,'repeat','Confirm password','','Other sessions will be signed out.','password');repeat.required=true;repeat.autocomplete='new-password';
-  button(commands,'Change password',null,'primary');
+  button(commands,'Change password',null,'hc-primary');
   editor.onsubmit=e=>{
     e.preventDefault();if(next.value!==repeat.value){feedback('Passwords do not match.',true);repeat.focus();return}
     send('password',{old:old.value,new:next.value});
   };show();
 }
-function widget(action){
+async function widget(action){
   const create=action==='create';
-  if(!confirm(create?'Create a read-only key? This invalidates any previous widget key.':'Revoke the widget key? Connected widgets and metrics collectors will lose access.'))return;
+  if(!await ask(create?
+    {title:'Create a read-only widget key?',note:'This invalidates any previous widget key.',accept:'Create'}:
+    {title:'Revoke the widget key?',note:'Connected widgets and metrics collectors will lose access.',accept:'Revoke',danger:true}))return;
   begin('Widget key');show();
   task('Updating key…',async id=>{
     const result=await api('api/settings/api-key',{action});
@@ -295,10 +314,10 @@ function widget(action){
       if(!result?.key)throw Error('No key returned. Try replacing the key.');
       const key=field(fields,'widget','Copy this key now',result.key,'You cannot view it again. Send it in the X-Api-Key header.');key.readOnly=true;
       button(commands,'Copy key',async()=>{
-        try{await navigator.clipboard.writeText(key.value);feedback('Copied.')}
+        try{await navigator.clipboard.writeText(key.value);Hemo.toast('Copied.')}
         catch{key.select();feedback('Key selected. Use your device’s Copy command.')}
-      },'primary');
-    }else feedback('Widget key revoked.');
+      },'hc-primary');
+    }else{closeEditor();Hemo.toast('Widget key revoked.')}
     refresh();
   });
 }
@@ -307,24 +326,24 @@ function account(){
   $('#new').hidden=!editable;
   text($('#access'),editable?'Changes apply as soon as you save.':'Read only. Edit the settings file and restart hemoscout to make changes.');
   stable($('#account'),settings,f=>{
-    const notify=add(f,'article');add(notify,'h2','Notifications');
+    const notify=add(f,'article',null,'hc-card');add(notify,'h2','Notifications');
     add(notify,'p',n.has_url?services[n.kind]+' · '+n.on.join(', '):'Get alerts for problems, reviews and imports.');
     if(editable&&n.managed!=='file')button(notify,n.has_url?'Edit notifications':'Set up notifications',()=>notifyEditor(n));
     else if(n.managed==='file')add(notify,'p','Managed in the settings file');
     if(!editable)return;
     if(setup.api_key!==false){
-      const box=add(f,'article');add(box,'h2','Widget key');add(box,'p','Read-only access to the widget and metrics.');
-      const row=add(box,'div',null,'buttons');
+      const box=add(f,'article',null,'hc-card');add(box,'h2','Widget key');add(box,'p','Read-only access to the widget and metrics.');
+      const row=add(box,'div',null,'hc-buttons');
       button(row,setup.has_api_key?'Replace key':'Create key',()=>widget('create'));
-      if(setup.has_api_key!==false)button(row,'Revoke key',()=>widget('delete'));
+      if(setup.has_api_key!==false)button(row,'Revoke key',()=>widget('delete'),'hc-danger');
     }
     if(setup.password){
-      const box=add(f,'article');add(box,'h2','Password');add(box,'p','Changing it signs out other sessions.');button(box,'Change password',passwordEditor);
+      const box=add(f,'article',null,'hc-card');add(box,'h2','Password');add(box,'p','Changing it signs out other sessions.');button(box,'Change password',passwordEditor);
     }
   });
 }
-const colours=['var(--accent)','var(--blue)','var(--good)','var(--amber)'];
-const colour=i=>colours[i%colours.length];
+const colours=['--blue','--purple','--cyan','--green','--orange','--red'];
+const colour=i=>'var('+colours[i%colours.length]+')';
 function options(el,values,blank){
   const old=el.value;
   if(el.dataset.names===values.join('|'))return;
@@ -335,8 +354,8 @@ function options(el,values,blank){
 options($('#kind'),['missing','cutoff','upgrade','cycle','queue','health','lists'],true);
 options($('#action'),['searched','would-search','skipped','done','would-do','error','info'],true);
 async function act(app,verb){
-  if(run||lastData?.running)return;
-  if(verb==='run'&&app.live&&!confirm('Run '+app.app+' now? This can start searches outside scheduled hours.'))return;
+  if(run||asking||lastData?.running)return;
+  if(verb==='run'&&app.live&&!await ask({title:'Run '+app.app+' now?',note:'This can start searches outside scheduled hours.',accept:'Run now'}))return;
   run=true;text($('#notice'),'');serial++;
   try{await api('api/apps/'+app.app+'/'+verb,{});await refresh();setTimeout(()=>{if(online)refresh()},1100)}
   catch(e){if(online)text($('#notice'),e.message)}finally{run=false}
@@ -345,10 +364,10 @@ function card(a,i,data){
   const parent=$('#cards');let node=parent.children[i];
   if(!node){node=$('#card').content.firstElementChild.cloneNode(true);parent.append(node)}
   const set=(s,v)=>text(node.querySelector(s),v);
-  node.style.setProperty('--series',colour(i));
-  node.style.setProperty('--dot',a.error?'var(--accent)':a.paused||!a.checked?'var(--amber)':'var(--good)');
-  set('small',a.kind+(a.paused?' · Paused':''));set('h2',a.app);
-  set('.badge',a.live?'Live':'Preview only');node.querySelector('.badge').classList.toggle('log',!a.live);
+  node.querySelector('.hc-meter').style.setProperty('--tone',colour(i));
+  node.querySelector('small').className='hc-dot '+(a.error?'hc-bad':a.paused||!a.checked?'hc-warn':'hc-ok');
+  set('small',(kinds[a.kind]||a.kind)+(a.paused?' · Paused':''));set('h2',a.app);
+  set('.hc-badge',a.live?'Live':'Preview only');node.querySelector('.hc-badge').className='hc-badge '+(a.live?'hc-ok':'hc-warn');
   set('.problem',a.error||(!a.ok&&a.checked?'Last run failed. See Activity.':''));
   node.querySelectorAll('strong').forEach((n,k)=>text(n,a.checked?num([a.missing,a.cutoff,a.waiting][k]):'—'));
   const passes=Object.values(a.limits).filter(p=>p.on),cap=passes.some(p=>!p.cap)?Infinity:passes.reduce((sum,p)=>sum+p.cap,0);
@@ -382,7 +401,7 @@ function ranking(box,rows,byType){
   });
 }
 function insights(f,a){
-  const box=add(f,'article'),r=a.results;
+  const box=add(f,'article',null,'hc-card'),r=a.results;
   add(box,'h2',a.app+' · Backlog');
   if(!a.coverage?.length)add(box,'p','No pass evaluated on the last run.');
   for(const x of a.coverage||[]){
@@ -394,7 +413,7 @@ function insights(f,a){
   if(a.coverage?.length)add(box,'p','Last run only. Sweep assumes full batches and no revisits, not successful downloads.');
   if(!r?.enabled)return;
   add(box,'h3','Outcomes · up to 30 days');
-  if(r.note)add(box,'p',r.note,'problem');
+  if(r.note)add(box,'p',r.note,'hc-note');
   add(box,'p',`${num(r.repeats)} releases failed across indexers · ${r.adaptive?'Adaptive':'Fixed'} · ≈${num(r.saved)} search requests saved this run`);
   add(box,'p','Ranked by verified yield. Grabs are time-matched; unmatched outcomes may still be pending.');
   ranking(box,r.types,true);ranking(box,r.indexers,false);
@@ -404,7 +423,6 @@ function insights(f,a){
 }
 function summary(d,review){
   const empty=!d.apps.length&&settings?.editable;
-  $('#cards').classList.toggle('single',d.apps.length===1);
   $('#welcome').hidden=!empty;$('.lead').hidden=!!empty;
   $('.bottom').hidden=!d.apps.length&&!d.tidy.length;$('#graph').hidden=!d.apps.length;
   $('#which').hidden=!d.apps.length;
@@ -422,7 +440,7 @@ function summary(d,review){
   $('#jobs').hidden=!d.tidy.length;
   stable($('#tidy'),d.tidy,f=>{for(const j of d.tidy){
     const box=add(f,'div'),row=add(box,'div',null,'row');add(row,'h3',j.job+' · '+(j.live?'Live':'Preview only'));add(row,'span',when(j.checked));
-    add(box,'span',j.summary||(j.checked?'No details':'Not checked yet'),j.ok||!j.checked&&!j.summary?'':'problem');
+    add(box,'span',j.summary||(j.checked?'No details':'Not checked yet'),j.ok||!j.checked&&!j.summary?'':'hc-note');
   }});
   stable($('#chart'),d.days,f=>{
     const groups=[...new Set(d.days.map(x=>x.day))].map(day=>d.days.filter(x=>x.day===day));
@@ -436,12 +454,12 @@ function summary(d,review){
   });
   stable($('#legend'),d.days,f=>names.forEach((name,i)=>{
     const total=d.days.filter(x=>x.app===name).reduce((n,x)=>n+x.searched,0);
-    const key=add(f,'span',name,'key');key.style.setProperty('--dot',colour(i));add(key,'b',num(total));
+    const key=add(f,'span',name,'hc-dot key');key.style.setProperty('--tone',colour(i));add(key,'b',num(total));
   }));
-  stable($('#limits'),[settings,d.apps.map(a=>[a.app,a.every_minutes,a.limits])],f=>{for(const a of d.apps){
-    const box=add(f,'article'),headRow=add(box,'div',null,'row'),config=settings?.apps.find(x=>x.name===a.app);
-    add(headRow,'h2',a.app);add(headRow,'span',a.live?'Live':'Preview only',a.live?'badge':'badge log');
-    add(box,'p',a.kind+' · Every '+num(a.every_minutes)+' min');
+  stable($('#limits'),[settings,d.apps.map(a=>[a.app,a.live,a.every_minutes,a.limits])],f=>{for(const a of d.apps){
+    const box=add(f,'article',null,'hc-card'),headRow=add(box,'div',null,'row'),config=settings?.apps.find(x=>x.name===a.app);
+    add(headRow,'h2',a.app);add(headRow,'span',a.live?'Live':'Preview only',a.live?'hc-badge hc-ok':'hc-badge hc-warn');
+    add(box,'p',(kinds[a.kind]||a.kind)+' · Every '+num(a.every_minutes)+' min');
     if(config)add(box,'p',config.url);
     const head=add(box,'div',null,'limit');for(const col of ['Pass','Batch','Per hour','Cooldown'])add(head,'span',col);
     for(const [kind,p] of Object.entries(a.limits)){
@@ -456,7 +474,7 @@ function summary(d,review){
 }
 function entries(node,rows,mode){
   stable(node,rows,f=>{
-    if(!rows.length){add(f,'span',mode==='wait'?'No waiting items in the last run.':mode==='items'?'Nothing needs a decision.':'No matching activity.');return}
+    if(!rows.length){add(f,'div',mode==='wait'?'No waiting items in the last run.':mode==='items'?'Nothing needs a decision.':'No matching activity.','hc-empty');return}
     for(const x of rows){
       const line=add(f,'div',null,'entry');
       if(mode==='events'){
@@ -501,8 +519,8 @@ async function activity(more=false){
 }
 function navigate(){
   const name=location.hash.slice(1);
-  tab=all('nav a:not([hidden])').some(a=>a.hash==='#'+name)?name:'overview';
-  all('nav a').forEach(a=>{if(a.hash==='#'+tab)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
+  tab=all('#views > a:not([hidden])').some(a=>a.hash==='#'+name)?name:'overview';
+  views.select(tab);
   all('section').forEach(s=>s.hidden=s.dataset.tab!==tab);
 }
 async function refresh(){
@@ -511,7 +529,7 @@ async function refresh(){
     const [d,review,config]=await Promise.all([api('api/overview'),api('api/review'),api('api/settings')]);
     if(id!==serial)return;
     settings=config;display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan||session.proxy;
-    $('nav a[href="#review"]').hidden=!review.length;text($('#count'),review.length);
+    views.show('review',!!review.length);views.count('review',review.length,'warn');text($('#count'),num(review.length));
     navigate();summary(d,review);
     if(tab==='review')entries($('#items'),review,'items');
     if(tab==='waiting'){
@@ -520,10 +538,10 @@ async function refresh(){
     }
     if(tab==='activity')await activity();
     if(id!==serial)return;
-    text($('#sync'),'Connected');$('#sync').style.removeProperty('--dot');text($('#notice'),'');
+    Hemo.status($('#sync'),'live');text($('#notice'),'');
   }catch(e){
     if(id!==serial)return;
-    text($('#sync'),'Offline');$('#sync').style.setProperty('--dot','var(--accent)');
+    Hemo.status($('#sync'),'offline');
     text($('#verdict'),'Updates stopped');text($('#notice'),'Could not refresh. '+e.message+' · Retrying…');
   }
 }

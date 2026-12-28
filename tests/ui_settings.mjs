@@ -20,11 +20,14 @@ const nodes=new Map();
 function $(s){if(!nodes.has(s))nodes.set(s,new Node(s));return nodes.get(s)}
 for(const id of ['#method','#secret','#repeat'])$('#auth').append($(id));
 const editor=$('#editor');editor.append($('#fields'));editor.append($('#commands'));
-const posts=[];let accept=true,session={setup:true,signed_in:false,methods:['password','token']};
+const shared=readFileSync(new URL('../hemocore/ui.blood',import.meta.url),'utf8');
+assert.doesNotMatch(shared,/innerHTML|outerHTML|insertAdjacentHTML/);
+const helpers=shared.slice(shared.indexOf('function el('),shared.indexOf('function label('));
+const questions=[],toasts=[],posts=[];let accept=true,session={setup:true,signed_in:false,methods:['password','token']};
 let refreshed=0,status=200;
 const ctx={$,all:s=>s==='[data-for]'?editor.tree.filter(n=>n.dataset.for):[],document:{createElement:t=>new Node(t)},
   Option:class{constructor(label,value){this.value=value}},window:{},location:{pathname:'/nested/scout/'},AbortSignal,
-  confirm:()=>accept,setTimeout:cb=>cb(),clearPages(){},refresh(){refreshed++},online:false,serial:0,lastData:null,
+  Hemo:{status(){},toast:msg=>toasts.push(msg),confirm:async options=>{questions.push(options);return accept}},setTimeout:cb=>cb(),clearPages(){},refresh(){refreshed++},online:false,serial:0,lastData:null,
   fetch:async(path,options)=>{
     assert.ok(!path.startsWith('/'));assert.equal(options.redirect,'error');
     if(options.body){assert.equal(options.headers['X-Hemoscout'],'1');posts.push([path,JSON.parse(options.body)])}
@@ -33,6 +36,7 @@ const ctx={$,all:s=>s==='[data-for]'?editor.tree.filter(n=>n.dataset.for):[],doc
     return {ok:status===200,status,text:async()=>JSON.stringify(data)};
   }};
 const run=code=>vm.runInNewContext(code,ctx);
+run(helpers+'Object.assign(Hemo,{put,el});');
 run(source.slice(source.indexOf('const text='),source.indexOf('const keys='))+
     source.slice(source.indexOf('let session='),source.indexOf('const colours=')));
 const field=name=>editor.elements.find(n=>n.name===name);
@@ -61,7 +65,7 @@ assert.ok(!('missing_group' in body));assert.equal(editor.elements.length,0);
 ctx.appEditor(original);assert.equal(field('key').value,'');assert.equal(field('key').required,false);
 command('Test connection').onclick();await tick();
 assert.deepEqual(posts.pop(),['api/settings/test',{name:'series',type:'sonarr',url:original.url,verify_tls:true}]);
-assert.equal($('#feedback').textContent,'Demo answered');
+assert.equal(toasts.pop(),'Demo answered');
 field('url').value+='2';field('url').oninput();assert.equal(field('key').required,true);
 command('Test connection').onclick();assert.equal(posts.length,0);
 field('url').value=original.url;field('url').oninput();field('missing_batch').value='8';field('missing_group').checked=true;
@@ -72,8 +76,11 @@ for(const kind of ['lidarr','readarr','whisparr','whisparr3']){
   ctx.appEditor({...original,type:kind});const payload=ctx.appBody(editor.elements);
   assert.equal('missing_group' in payload,kind!=='whisparr3');assert.ok(!('upgrade' in payload));assert.ok(!('adaptive' in payload));
 }
-accept=false;command('Delete').onclick();assert.equal(posts.length,0);
-accept=true;command('Delete').onclick();await tick();assert.equal(posts.pop()[0],'api/settings/apps/series/delete');
+editor.oninput();accept=false;await ctx.cancel();assert.ok(field('url'));
+assert.equal(questions.pop().accept,'Discard');
+await command('Delete').onclick();assert.equal(posts.length,0);
+const question=questions.pop();assert.match(question.title,/series/);assert.equal(question.accept,'Delete');assert.equal(question.danger,true);
+accept=true;command('Delete').onclick();command('Delete').onclick();await tick();assert.equal(posts.length,1);assert.equal(posts.pop()[0],'api/settings/apps/series/delete');
 ctx.notifyEditor({kind:'ntfy',has_url:true,on:['review'],managed:'page'});
 assert.equal(field('url').value,'');command('Send test').onclick();await tick();
 assert.deepEqual(posts.pop(),['api/settings/notify/test',{kind:'ntfy',on:['review']}]);
@@ -90,7 +97,7 @@ ctx.passwordEditor();field('old').value='previous demo';field('new').value='new 
 editor.onsubmit(submit);assert.equal(posts.length,0);field('repeat').value=field('new').value;editor.onsubmit(submit);await tick();
 assert.deepEqual(posts.pop(),['api/settings/password',{old:'previous demo',new:'new demo password'}]);
 ctx.widget('create');await tick();assert.equal(field('widget').value,'one-time-demo');assert.ok(command('Copy key'));
-ctx.closeEditor();assert.equal(field('widget'),undefined);ctx.widget('delete');await tick();
+ctx.closeEditor();assert.equal(field('widget'),undefined);ctx.widget('delete');await tick();assert.equal(questions.at(-1).accept,'Revoke');assert.equal(questions.at(-1).danger,true);
 assert.deepEqual(posts.pop(),['api/settings/api-key',{action:'delete'}]);
 ctx.location.pathname='/nested/scout';await ctx.api('login',{});assert.equal(posts.pop()[0],'scout/login');
 assert.ok(refreshed>0);

@@ -207,7 +207,13 @@ class Web(Case):
             h, page = self.request("/", auth=False)
             self.assertIn("text/html", h["Content-Type"])
             self.assertIn(b"hemoscout", page.lower())
-            self.assertRegex(page.lower(), b"restart|at start|on start")
+            head, body = page.split(b"</head>", 1)
+            self.assertLess(head.index(b".hc-top{"), head.index(b"window.Hemo ="))
+            self.assertLess(head.index(b"window.Hemo ="), head.index(b".metrics{"))
+            for marker in (b'class="hc-brand"', b'Hemo.nav(', b'Hemo.theme(', b'await Hemo.confirm('):
+                self.assertIn(marker, body)
+            self.assertNotIn(b'localStorage.theme', page)
+            self.assertRegex(body.lower(), b"restart|at start|on start")
             for path in (OV, "/api/events", "/api/review", "/api/waiting/radarr"):
                 self.request(path, 401, auth=False)
             for path in (APP + "run", APP + "pause", APP + "resume", "/logout"):

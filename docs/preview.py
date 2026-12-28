@@ -24,7 +24,8 @@ def page():
     def part(file, name):
         source = (ROOT / (file + '.blood')).read_text()
         return source.split('const ' + name + ': str = r##"', 1)[1].split('"##', 1)[0]
-    return part('page', 'SHELL') + part('style', 'STYLE') + part('page', 'CONTENT') + part('script', 'SCRIPT')
+    return (part('page', 'SHELL') + part('hemocore/ui', 'STYLE') + part('hemocore/ui', 'SCRIPT')
+            + part('style', 'STYLE') + part('page', 'CONTENT') + part('script', 'SCRIPT'))
 
 
 def settings():

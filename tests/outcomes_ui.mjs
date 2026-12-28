@@ -10,8 +10,10 @@ class Element {
   append(child){this.children.push(child)}
   get text(){return [this.textContent,...this.children.map(x=>x.text)].join(' ')}
 }
+const shared=readFileSync(new URL('../hemocore/ui.blood',import.meta.url),'utf8');
+const helpers=shared.slice(shared.indexOf('function el('),shared.indexOf('function label('));
 const fixture={document:{createElement:()=>new Element()}};
-vm.runInNewContext(js.slice(js.indexOf('const fmt='),js.indexOf('const keys='))+
+vm.runInNewContext(helpers+'const Hemo={put,el};'+js.slice(js.indexOf('const fmt='),js.indexOf('const keys='))+
   js.slice(js.indexOf('function ranking('),js.indexOf('function summary(')),fixture);
 const root=new Element();
 const row={name:'A',searches:10,grabs:4,downloads:3,imports:2,verified:1,failures:1,errors:0};
@@ -21,6 +23,7 @@ fixture.insights(root,{app:'demo',checked:123456,coverage:[{kind:'missing',unit:
 for(const text of ['50 / 200 items inspected','150 unevaluated','6 on cooldown','Next timed eligibility:',
   '2 releases failed across indexers','≈1 search requests saved','4 grabs (40%)','1 verified imports · 10%',
   '1. B · 4 grabs','2. A · 4 grabs','2 verified imports · 50%','eng 5.1 · fra 2ch — 5.1 / 7.1: yes'])assert.ok(root.text.includes(text),text);
+assert.equal(root.children[0].className,'hc-card');
 const old=new Element();fixture.insights(old,{app:'legacy'});assert.ok(old.text.includes('No pass evaluated'));
 console.log('Overview coverage, ranking, denominators, audio, legacy status: OK');
 

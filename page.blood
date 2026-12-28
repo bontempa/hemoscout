@@ -2,6 +2,8 @@ namespace hemoscout
 
 priv fn page() -> str {
     let body = SHELL.clone()
+    body.push(hemocore.ui.STYLE)
+    body.push(hemocore.ui.SCRIPT)
     body.push(STYLE)
     body.push(CONTENT)
     body.push(SCRIPT)
@@ -10,43 +12,43 @@ priv fn page() -> str {
 
 const SHELL: str = r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0d0f14"><title>hemoscout</title>
+<meta name="theme-color" content="#101319"><title>hemoscout</title>
 <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJoZW1vc2NvdXQiPjxkZWZzPjxsaW5lYXJHcmFkaWVudCBpZD0iaGVtb3Njb3V0LWciIHgxPSIwIiB5MT0iMCIgeDI9IjEiIHkyPSIxIj48c3RvcCBzdG9wLWNvbG9yPSIjZmY2YWE5Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZDMxMjVmIi8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTUiIGZpbGw9InVybCgjaGVtb3Njb3V0LWcpIi8+PHBhdGggc3Ryb2tlPSIjZmZmIiBzdHJva2Utb3BhY2l0eT0iLjUiIHN0cm9rZS13aWR0aD0iNiIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBkPSJtNDcuNSA0Ny41IDQgNCIvPjxjaXJjbGUgY3g9IjI3LjUiIGN5PSIyNy41IiByPSI5IiBmaWxsPSIjZmZmIiBmaWxsLW9wYWNpdHk9Ii4yNSIvPjxwYXRoIGZpbGw9IiNmZmYiIGZpbGwtcnVsZT0iZXZlbm9kZCIgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoMjcuNSAyNy41KSByb3RhdGUoOTApIiBkPSJNMCAtMTUuNUgxMi4wOVExNS41IC0xNS41IDE1LjUgLTEyLjA5VjBBMTUuNSAxNS41IDAgMSAxIDAgLTE1LjVaTTAgLTlBOSA5IDAgMSAwIDAgOUE5IDkgMCAxIDAgMCAtOVoiLz48L3N2Zz4=">
 "##
 
 const CONTENT: str = r##"</head><body>
-<a href="#" id="skip">Skip to content</a>
-<header><div class="wrap bar"><a class="brand" href="#overview" translate="no"><img width="32" height="32" alt="">hemoscout</a>
-<nav hidden aria-label="Dashboard"><a href="#overview">Overview</a><a href="#activity">Activity</a><a href="#waiting">Waiting</a><a href="#review" hidden>Needs you <b id="count"></b></a><a href="#settings">Settings</a></nav>
-<div class="tools"><span id="sync" role="status"></span><button id="theme" aria-label="Toggle light theme" title="Toggle light theme"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path fill="currentColor" d="M12 3a9 9 0 0 0 0 18Z"/></svg></button><button id="out" hidden>Sign out</button></div></div></header>
-<main tabindex="-1" class="wrap"><p id="notice" role="alert"></p><p id="saved" role="status"></p>
-<form id="auth" hidden>
+<a href="#" class="hc-skip" id="skip">Skip to content</a>
+<header class="hc-top"><div class="hc-wrap"><a class="hc-brand" href="#overview" translate="no"><img width="32" height="32" alt="">hemoscout</a>
+<nav id="views" hidden aria-label="Dashboard"></nav>
+<div class="hc-end"><span id="sync" role="status"></span><button id="theme"></button><button id="out" hidden></button></div></div></header>
+<main tabindex="-1" class="hc-wrap hc-main"><p id="notice" class="hc-note" role="alert"></p>
+<form id="auth" class="hc-card" hidden>
 <h1>Sign in</h1><p id="hint"></p>
-<label hidden>Sign in with<select name="method" id="method"></select></label>
-<label><span id="credential"></span><input id="secret" name="password" autocomplete="current-password" type="password" required spellcheck="false"></label>
-<label hidden>Confirm password<input id="repeat" name="repeat" autocomplete="new-password" type="password"></label>
-<p role="alert" id="error"></p><button class="primary">Sign in</button></form>
-<dialog aria-labelledby="editing"><form id="editor" autocomplete="off">
+<label class="hc-field" hidden>Sign in with<select name="method" id="method"></select></label>
+<label class="hc-field"><span id="credential"></span><input id="secret" name="password" autocomplete="current-password" type="password" required spellcheck="false"></label>
+<label class="hc-field" hidden>Confirm password<input id="repeat" name="repeat" autocomplete="new-password" type="password"></label>
+<p role="alert" class="hc-note" id="error"></p><button class="hc-primary">Sign in</button></form>
+<dialog class="hc-dialog editor" aria-labelledby="editing"><form id="editor" autocomplete="off">
 <div class="row"><h2 id="editing"></h2><button type="button" id="cancel">Cancel</button></div>
-<div id="fields"></div><div class="actions"><p role="status" id="feedback" tabindex="-1"></p><div class="buttons" id="commands"></div></div>
+<div id="fields"></div><div class="actions"><p role="status" class="hc-note" id="feedback" tabindex="-1"></p><div class="hc-buttons" id="commands"></div></div>
 </form></dialog>
 <div id="dashboard" hidden>
-<section data-tab="overview"><div class="lead"><div><h1 id="verdict"></h1><div id="detail"></div></div><span id="asof"></span></div>
-<article id="welcome" hidden><h1>Connect your library</h1><p>Start in preview mode to see which items hemoscout would search for. Nothing goes to your indexers until you enable live searches.</p><button class="primary" id="first">Add your first app</button></article>
+<section data-tab="overview"><div class="hc-head lead"><div><h1 id="verdict"></h1><div id="detail"></div></div><small id="asof" class="hc-push"></small></div>
+<article class="hc-card" id="welcome" hidden><h1>Connect your library</h1><p>Start in preview mode to see which items hemoscout would search for. Nothing goes to your indexers until you enable live searches.</p><button class="hc-primary" id="first">Add your first app</button></article>
 <div id="cards"></div>
-<div class="bottom"><article id="graph"><div class="row"><h2>Searches</h2><span>Last 14 days · UTC</span></div><div id="chart"></div><div id="legend"></div></article>
-<article id="jobs"><h2>Housekeeping</h2><div id="tidy"></div></article></div>
+<div class="bottom"><article class="hc-card" id="graph"><div class="row"><h2>Searches</h2><span>Last 14 days · UTC</span></div><div id="chart"></div><div id="legend"></div></article>
+<article class="hc-card" id="jobs"><h2>Housekeeping</h2><div id="tidy"></div></article></div>
 <div id="insights"></div>
 </section>
-<section hidden data-tab="activity"><h1>Activity</h1><div class="filters"><select aria-label="Filter by app" id="app"><option value="">All apps</option></select><select aria-label="Filter by kind" id="kind"><option value="">All kinds</option></select><select aria-label="Filter by action" id="action"><option value="">All actions</option></select><input type="search" id="title" aria-label="Filter by title" placeholder="Filter by title…" maxlength="32"></div><article id="events"></article><button id="more" hidden>Load more</button></section>
-<section hidden data-tab="waiting"><h1>Waiting</h1><div class="filters"><select aria-label="Choose app" id="which"></select></div><article id="wait"></article></section>
-<section hidden data-tab="review"><h1>Needs you</h1><article id="items"></article></section>
-<section hidden data-tab="settings"><div class="row"><h1>Settings</h1><button id="new" hidden class="primary">+ Add app</button></div>
-<p id="access"></p><div id="limits"></div><div id="account"></div></section>
+<section hidden data-tab="activity"><div class="hc-head"><h1>Activity</h1><div class="filters hc-push"><select aria-label="Filter by app" id="app"><option value="">All apps</option></select><select aria-label="Filter by kind" id="kind"><option value="">All kinds</option></select><select aria-label="Filter by action" id="action"><option value="">All actions</option></select><label class="hc-find"><input type="search" id="title" aria-label="Filter by title" placeholder="Filter by title…" maxlength="32"><kbd>/</kbd></label></div></div><article class="hc-card" id="events"></article><button id="more" hidden>Load more</button></section>
+<section hidden data-tab="waiting"><div class="hc-head filters"><h1>Waiting</h1><select aria-label="Choose app" class="hc-push" id="which"></select></div><article class="hc-card" id="wait"></article></section>
+<section hidden data-tab="review"><div class="hc-head"><h1>Needs you</h1><small id="count"></small></div><article class="hc-card" id="items"></article></section>
+<section hidden data-tab="settings"><div class="hc-head"><h1>Settings</h1><button id="new" hidden class="hc-primary hc-push"> Add app</button></div>
+<p class="hc-note hc-info" id="access"></p><div id="limits"></div><div id="account"></div></section>
 <footer></footer></div></main>
-<template id="card"><article><div class="row"><div class="identity"><small></small><h2></h2></div><span class="badge"></span></div><p class="problem"></p>
+<template id="card"><article class="hc-card"><div class="row"><div class="identity"><small></small><h2></h2></div><span class="hc-badge"></span></div><p class="hc-note problem"></p>
 <div class="metrics"><div>Missing<strong></strong></div><div>Below cutoff<strong></strong></div><div>Waiting<strong></strong></div></div>
-<div class="row"><span>Searches this hour</span><b class="hour"></b></div><div class="track"><i></i></div>
+<div class="row"><span>Searches this hour</span><b class="hour"></b></div><div class="hc-meter"><i></i></div>
 <div class="row times"><span>Last run <b></b></span><span>Next run <b></b></span></div>
-<p class="guidance"></p><div class="buttons"><button class="primary">Run now</button><button>Pause</button><button hidden>Edit</button></div></article></template>
+<p class="hc-note hc-warn guidance"></p><div class="hc-buttons"><button class="hc-primary">Run now</button><button>Pause</button><button class="hc-push" hidden>Edit</button></div></article></template>
 "##
