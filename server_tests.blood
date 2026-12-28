@@ -1,0 +1,38 @@
+namespace hemoscout
+
+test "password length counts characters, not bytes; no variable PHC work factor" {
+    assert (try check_length("ééééééééé")).is_err()
+    check_length("éééééééééé")?
+    assert (try salt_of("$$argon2id$$v=19$$m=8,t=1,p=1$$x$$x")).is_err()
+    assert (try salt_of("${PHC_PREFIX}x$$x")).is_err()
+}
+
+test "proxy identity and forwarding need a trusted connection" {
+    let head = "GET /api/session HTTP/1.1\r\nHost: localhost\r\nRemote-User: visitor\r\nX-Forwarded-For: 192.0.2.3, 192.0.2.4"
+    let direct = parse_peer(head,"",[],[],"","peer")?
+    let proxied = parse_peer(head,"",[],[],"remote-user","peer")?
+    assert !direct.proxy && direct.address == "peer"
+    assert proxied.proxy && proxied.address == "192.0.2.4:1"
+    assert (try parse_peer("$head\r\nRemote-User: other","",[],[],"remote-user","peer")).is_err()
+    assert scoped_cookie("id",ServerRules { url_base: "/a/b", secure: true }).cookie.contains("Path=/a/b;")
+}
+
+test "settings reparse with pass options and no raw keys" {
+    let page = parse_rules("[app tv]\ntype = sonarr\nurl = https://example.test/series\nkey_file = keys/tv.key\nmissing_group = yes\nmissing_skip_tags = old\ncutoff_batch = 8\nupgrade_days = 120\norder = oldest\n")?
+    let text = page_text(page,["example-private-value"])?
+    assert !text.contains("example-private-value")
+    let saved = parse_rules(text)?
+    let a = saved.apps[0].clone()
+    assert a.missing.group && a.missing.skip_tags.contains("old")
+    assert a.cutoff.batch == 8 && a.upgrade.cooldown_days == 120 && !a.random
+    assert (try parse_rules("$text\n[app   tv]\n")).is_err()
+    assert (try form("{\"url\":\"a\",\"url\":\"b\"}")).is_err()
+}
+
+test "reject raw controls and credentials in addresses" {
+    for url in ["http://", "http://:1", "https://a@b", "http://example/#fragment", "http://one\ntwo", "http://one\ttwo", "http://x?key=v", "http://a\\b"] {
+        assert !url_ok(url,false)
+    }
+    assert url_ok("http://radarr:7878/base",false)
+    assert url_ok("https://example.test/path?topic=x",true)
+}

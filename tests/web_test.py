@@ -498,3 +498,261 @@ class Web(Case):
                 self.assertLess(time.monotonic() - start, 1)
             with self.assertRaises(ConnectionRefusedError):
                 self.connect().close()
+
+    def post_json(self, path, data, code=200, cookie=(), auth=False, origin=True):
+        extra = list(cookie)
+        if origin:
+            extra.append("Origin: http://" + self.host)
+        h, raw = self.request(path, code, "POST", auth, json.dumps(data).encode(), extra)
+        return h, json.loads(raw or "{}")
+
+    def test_setup_race_password_login_change_and_recovery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        password = self.root / "password"
+        self.setup_server(token=False, extra=f"password_file = {password}\nweb_settings = yes\n")
+        words = ("first visitor", "other visitor")
+        with self.serving(restart=True, wait=False):
+            session = lambda: json.loads(self.request("/api/session", auth=False)[1])
+            self.assertTrue(session()["setup"])
+            self.request(OV, 401, auth=False)
+            self.post_json("/setup", {"password": "short"}, 400)
+            self.post_json("/setup", {"password": words[0]}, 403, origin=False)
+            barrier = threading.Barrier(2)
+
+            def attempt(pw):
+                barrier.wait()
+                h, _ = self.post_json("/setup", {"password": pw}, (201, 404), ["Cookie: " + "hemoscout=fixed"])
+                return h.get("Set-Cookie")
+
+            with ThreadPoolExecutor(2) as pool:
+                cookies = list(pool.map(attempt, words))
+            self.assertEqual(sum(bool(x) for x in cookies), 1)
+            winner = next(i for i, c in enumerate(cookies) if c)
+            original = ["Cookie: " + cookies[winner].split(";")[0]]
+            self.assertNotIn("fixed", original[0])
+            self.assertEqual(password.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(password.read_text().startswith("$argon2id$v=19$m=19456,t=2,p=1$"))
+            self.assertFalse(session()["setup"])
+            self.assertEqual(session()["methods"], ["password"])
+            self.post_json("/setup", {"password": words[1-winner]}, 404)
+            self.post_json("/login", {"password": words[1-winner]}, 401)
+            h, _ = self.post_json("/login", {"password": words[winner]}, 204)
+            second = ["Cookie: " + h["Set-Cookie"].split(";")[0]]
+            self.request(OV, auth=False, extra=original)
+            self.request(OV, auth=False, extra=second)
+            self.post_json("/api/settings/password", {"old": "wrong", "new": "renewed password"}, 401, second)
+            h, _ = self.post_json("/api/settings/password", {"old": words[winner], "new": "renewed password"}, 204, second)
+            self.request(OV, 401, auth=False, extra=original)
+            self.request(OV, auth=False, extra=["Cookie: " + h["Set-Cookie"].split(";")[0]])
+            self.post_json("/login", {"password": "renewed password"}, 204)
+            self.cli("healthcheck")
+        self.cli("healthcheck", code=1)
+        subprocess.run([self.binary, "--config", self.cfg, "--state", self.state, "set-password"],
+                       env=self.env, input=b"replacement phrase\n", check=True, timeout=10)
+        with self.serving(restart=True, wait=False):
+            self.post_json("/login", {"password": "replacement phrase"}, 204)
+            for i in range(5):
+                self.post_json("/login", {"password": "wrong"}, 401, [f"X-Forwarded-For: 192.0.2.{i}"])
+            self.post_json("/login", {"password": "replacement phrase"}, 429)
+
+    def test_proxy_base_and_hosts(self):
+        self.env["HEMOSCOUT_HOSTS"] = "one.example,Two.Example"
+        proxy = "proxy_header = Remote-User\ntrusted_proxies = 127.0.0.0/24\nurl_base = /tool/scout\n"
+        prefix = "/tool/scout"
+        user = ["Remote-User: visitor"]
+        with self.serving(extra=proxy, wait=False):
+            self.request("/health", omit=["Host"], extra=["Host: two.example"])
+            self.request(prefix + "/health")
+            self.request(prefix + "/")
+            self.assertEqual(self.request(prefix, 308)[0]["Location"], prefix + "/")
+            for path in ("/", "/tool/scouted/", OV, "/tool/scout%2fapi/overview"):
+                self.request(path, 404)
+            self.request(prefix + OV, 401, auth=False)
+            self.request(prefix + OV, auth=False, extra=user)
+            self.request(prefix + OV, 400, auth=False, extra=user * 2)
+            self.request(prefix + "/logout", 403, "POST", False, b"{}", user)
+            self.request(prefix + "/logout", 403, "POST", False, b"{}", user + ["Origin: http://" + self.host + prefix])
+            self.post_json(prefix + "/logout", {}, 204, user)
+            h, _ = self.post_json(prefix + "/login", {"token": self.token}, 204)
+            self.assertIn("Path=" + prefix + ";", h["Set-Cookie"])
+            for i in range(5):
+                self.post_json(prefix + "/login", {"token": "bad"}, 401, [f"X-Forwarded-For: 192.0.2.{i}, 192.0.2.9"])
+            self.post_json(prefix + "/login", {"token": self.token}, 429, ["X-Forwarded-For: 192.0.2.9"])
+            self.post_json(prefix + "/login", {"token": self.token}, 204, ["X-Forwarded-For: 192.0.2.10"])
+        with self.serving(token=False, extra=proxy.replace("127.0.0.0/24", "192.0.2.1"), wait=False):
+            self.request(prefix + OV, 401, auth=False, extra=user + ["X-Forwarded-For: 192.0.2.1"])
+
+    def test_settings_reload_secret_scope_and_widget(self):
+        api = "/api/settings"
+        self.r.data["system/status"]["appName"] = "Radarr"
+        app = dict(name="films", type="radarr", url=self.url + "/radarr", missing_batch=4, skip_tags=["test"])
+        key_file = self.root / "keys/films.key"
+        saved = self.root / "apps.conf"
+        widget = self.root / "widget"
+        with self.serving(extra=f"web_settings = yes\napi_key_file = {widget}\n"):
+            self.request(api, 401, auth=False)
+            self.assertEqual(self.get(api)["apps"][0]["managed"], "file")
+            self.post_json(api + "/apps", dict(app, name="radarr"), 409, auth=True)
+            self.post_json(api + "/apps/radarr/delete", {}, 409, auth=True)
+            for name in ("../x", "..", "bad\n[server]", "-option", "a/b", "%2e", "A"):
+                self.post_json(api + "/apps", dict(app, name=name, key=self.credential), 400, auth=True)
+            self.post_json(api + "/apps", app, 400, auth=True)
+            for extra in (dict(key_file="/other"), dict(hours="\n[server]"), dict(missing_batch=999),
+                          dict(url="http://bad\r\nHost: another"), dict(missing_group=True)):
+                self.post_json(api + "/apps", dict(app, key=self.credential, **extra), 400, auth=True)
+            self.post_json(api + "/apps", dict(app, key=self.credential, padding="x" * 16384), 413, auth=True)
+            data = json.dumps(dict(app, key=self.credential)).encode().ljust(16384)
+            self.request(api + "/apps", 200, "POST", True, data, ["Origin: http://" + self.host])
+            self.assertEqual(key_file.read_text(), self.credential)
+            self.assertEqual(key_file.parent.stat().st_mode & 0o777, 0o700)
+            for f in (saved, key_file):
+                self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(self.credential, saved.read_text())
+            self.assertEqual(self.get()["apps"][-1]["app"], "films")
+            self.assertFalse(self.get()["apps"][-1]["live"])
+            before = saved.read_bytes()
+            for changed in (dict(url=self.url + "/sonarr"), dict(verify_tls=False), dict(type="sonarr")):
+                for path in ("/apps", "/test"):
+                    self.post_json(api + path, dict(app, **changed), 400, auth=True)
+            self.assertEqual(saved.read_bytes(), before)
+            self.post_json(api + "/test", app, 202, auth=True)
+            until(lambda: not self.get(api + "/test")["running"])
+            self.assertTrue(self.get(api + "/test")["ok"])
+            self.assertIn("radarr", self.cli("check-app", "films")[0].lower())
+            self.post_json(api + "/apps", dict(app, every_minutes=33), auth=True)
+            self.assertEqual(self.get()["apps"][-1]["every_minutes"], 33)
+            self.assertEqual(self.get(api)["apps"][-1]["skip_tags"], ["test"])
+            dest = self.url + "/private-message-path"
+            self.post_json(api + "/notify", dict(kind="json", url=dest, on=["problem"]), auth=True)
+            self.assertNotIn(dest, saved.read_text() + json.dumps(self.get(api)))
+            self.assertEqual((self.root / "keys/notify.url").read_text(), dest)
+            self.post_json(api + "/notify/test", {"kind": "json"}, 202, auth=True)
+            until(lambda: not self.get(api + "/test")["running"])
+            self.assertNotIn(dest, json.dumps(self.get(api + "/test")))
+            key = self.post_json(api + "/api-key", dict(action="create"), auth=True)[1]["key"]
+            self.assertEqual(widget.read_text(), key)
+            self.assertNotIn(key, json.dumps(self.get(api)))
+            for header in ("X-Api-Key: ", "Authorization: Bearer "):
+                hdr = [header + key]
+                self.request(api, 401, auth=False, extra=hdr)
+                self.request(OV, 401, auth=False, extra=hdr)
+                self.request("/api/v1/widget", 401, auth=False, extra=[header + "wrong"])
+                data = json.loads(self.request("/api/v1/widget", auth=False, extra=hdr)[1])
+                self.assertEqual(data["apps"], 2)
+                self.assertEqual(set(data), set("status apps missing cutoff searched_today searched_hour found_week waiting next_run version".split()))
+                h, metrics = self.request("/metrics", auth=False, extra=hdr)
+                self.assertIn("0.0.4", h["Content-Type"])
+                self.assertIn(b'hemoscout_app_up{app="radarr"}', metrics)
+                self.assertIn(b'hemoscout_build_info', metrics)
+            self.post_json(api + "/api-key", dict(action="delete"), auth=True)
+            self.request("/metrics", 401, auth=False, extra=hdr)
+            self.assertFalse(widget.exists())
+        with self.serving(restart=True, wait=False):
+            self.assertEqual(self.get(api)["apps"][-1]["every_minutes"], 33)
+            self.assertEqual(self.get(api)["notify"]["managed"], "page")
+            self.post_json(api + "/notify/delete", {}, auth=True)
+            self.post_json(api + "/apps/films/delete", {}, auth=True)
+            self.assertFalse(key_file.exists())
+            self.assertFalse((self.root / "keys/notify.url").exists())
+            self.assertEqual(len(self.get()["apps"]), 1)
+
+    def test_init_links_readonly_and_duplicate_sections(self):
+        path = self.root / "new/sub/config"
+        self.cli("--config", str(path), "init")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertIn("password_file", path.read_text())
+        path.write_text("do not change")
+        self.cli("--config", str(path), "init")
+        self.assertEqual(path.read_text(), "do not change")
+        with self.serving():
+            self.assertFalse(self.get("/api/settings")["editable"])
+            self.post_json("/api/settings/apps", {}, 403, auth=True)
+        password = self.root / "pw"
+        password.symlink_to(self.root / "missing")
+        self.setup_server(extra=f"password_file = {password}\n")
+        self.cli("serve", code=1)
+        with self.serving(extra="web_settings = yes\n"):
+            app = dict(type="radarr", name="safe", url=self.url + "/radarr", key=self.credential)
+            keys = self.root / "keys"
+            keys.symlink_to(self.root)
+            self.post_json("/api/settings/apps", app, 503, auth=True)
+            self.assertFalse((self.root / "safe.key").exists())
+            keys.unlink()
+            keys.mkdir(0o700)
+            (keys / "safe.key").symlink_to(self.key)
+            self.post_json("/api/settings/apps", app, 503, auth=True)
+        extra = self.root / "apps.conf"
+        extra.write_text(self.app())
+        extra.chmod(0o600)
+        self.cli("serve", code=(1, 2))
+        extra.write_text("[server]\nport=9876\n")
+        self.cli("serve", code=(1, 2))
+
+    def test_pending_hash_capacity_and_disconnect(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.setup_server(extra=f"password_file = {self.root}/password\n")
+        with self.serving(restart=True, wait=False):
+            self.post_json("/setup", {"password": "ten or more characters"}, 201)
+            barrier = threading.Barrier(10)
+
+            def attempt(i):
+                body = json.dumps(dict(password="ten or more characters" if i % 2 else "bad")).encode()
+                barrier.wait()
+                conn = http.client.HTTPConnection(*self.addr, timeout=12)
+                try:
+                    conn.request("POST", "/login", body, {"X-Hemoscout": "1", "Origin": "http://" + self.host,
+                                                         "Content-Type": "application/json"})
+                    with conn.getresponse() as reply:
+                        if reply.status == 204:
+                            self.assertEqual(i % 2, 1)
+                        else:
+                            self.assertIsNone(reply.getheader("Set-Cookie"))
+                            self.assertIn(reply.status, (401, 429, 503))
+                        return reply.status
+                finally:
+                    conn.close()
+
+            with ThreadPoolExecutor(10) as pool:
+                results = list(pool.map(attempt, range(10)))
+            self.assertIn(503, results)
+            self.assertTrue({204, 401}.intersection(results))
+            with self.connect() as conn:
+                body = json.dumps(dict(password="ten or more characters")).encode()
+                conn.sendall((f"POST /login HTTP/1.1\r\nHost: {self.host}\r\nOrigin: http://{self.host}\r\n"
+                              "Content-Type: application/json\r\nX-Hemoscout: 1\r\n"
+                              f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+            for _ in range(10):
+                self.request(OV, 401, auth=False)
+                self.request("/health", auth=False)
+
+    def test_widget_verified_imports_and_preview_counts(self):
+        self.r.data["wanted/missing"] = [movie(1)]
+        with self.serving():
+            rows = [dict(at=now()-age, kind="missing", item=i, imported=True, audio={"tracks": tracks})
+                    for i, (age, tracks) in enumerate(((1, ["en"]), (604801, ["en"]), (1, [])))]
+            (self.state / "outcomes-radarr.json").write_text(json.dumps(rows))
+            data = self.get("/api/v1/widget")
+            self.assertEqual((data["found_week"], data["searched_hour"]), (1, 1))
+            self.request(APP + "pause", 204, "POST", body=b"{}")
+            paused = self.get("/api/v1/widget")
+            self.assertEqual((paused["status"], paused["next_run"]), ("paused", 0))
+
+    def test_running_job_keeps_credential_and_settings_snapshot(self):
+        api = "/api/settings/apps"
+        service = dict(name="more", type="radarr", url=self.url + "/radarr", key=self.credential)
+        with self.serving(extra="web_settings = yes\n"):
+            self.r.calls.clear()
+            gate = threading.Event()
+            self.r.fault["system/status"] = gate
+            try:
+                self.post_json(api, service, auth=True)
+                until(lambda: self.r.calls)
+                self.post_json(api, dict(service, url=self.url + "/elsewhere", key="differentcredential"), auth=True)
+                self.post_json(api + "/more/delete", {}, auth=True)
+                self.assertEqual(len(self.get()["apps"]), 1)
+            finally:
+                gate.set()
+            until(lambda: self.get()["running"] is None)
+            self.assertTrue(self.read("status-more.json")["ok"])
+            self.assertTrue(any(path == "wanted/missing" for _, path, _, _ in self.r.calls))
+            self.assertFalse(self.r.writes)
