@@ -1,0 +1,39 @@
+namespace hemoscout
+
+test "notice bodies are bounded and preserve UTF-8" {
+    assert notice_line("abé", 3) == "ab…"
+    assert notice_line("abé", 4) == "abé"
+    let items: Vec<str> = []
+    for i in 0..10 { items.push("$i\titem\r\n") }
+    assert notice("import", "title", items, 1).lines.len() == 10
+    items.push("one more")
+    let n = notice("import", "title", items, 1)
+    assert n.lines[0] == "0 item"
+    assert n.lines[10] == "and 1 more"
+}
+
+test "ntfy headers are ASCII, and only data may contain newlines" {
+    assert ntfy_title("hello") == "hello"
+    assert ntfy_title("Café") == "=?UTF-8?B?Q2Fmw6k=?="
+    assert !ntfy_title("a\r\nb").contains("\n")
+    assert (try curl_value("header", "Title: a\nb")).is_err()
+    assert curl_value("data-raw", "a\nb")? == "data-raw = \"a\\nb\"\n"
+}
+
+test "Discord escapes formatting even after a literal backslash" {
+    assert discord_text("\\*x* _x_ ~x~ `x` ||x||") == "\\\\\\*x\\* \\_x\\_ \\~x\\~ \\`x\\` \\|\\|x\\|\\|"
+}
+
+test "cycles wait for two; health opens immediately and recovers independently" {
+    let state = NoticeState {}
+    assert notice_change(mut state, "cycle", true, true) == "pending"
+    assert notice_change(mut state, "health", true, false) == "failed"
+    assert notice_change(mut state, "cycle", false, true) == "pending"
+    assert notice_change(mut state, "cycle", true, true) == "pending"
+    assert notice_change(mut state, "cycle", true, true) == "failed"
+    assert notice_change(mut state, "health", false, false) == "recovered"
+    assert notice_change(mut state, "cycle", true, true) == ""
+    assert notice_change(mut state, "cycle", false, true) == "recovered"
+    assert notice_change(mut state, "cycle", false, true) == ""
+    assert state.open.is_empty() && state.pending.is_empty()
+}
