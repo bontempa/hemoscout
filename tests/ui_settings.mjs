@@ -79,6 +79,13 @@ assert.equal(field('url').value,'');command('Send test').onclick();await tick();
 assert.deepEqual(posts.pop(),['api/settings/notify/test',{kind:'ntfy',on:['review']}]);
 field('import').checked=true;editor.onsubmit(submit);await tick();
 assert.deepEqual(posts.pop(),['api/settings/notify',{kind:'ntfy',on:['review','import']}]);
+ctx.notifyEditor({kind:'discord',has_url:false,on:[],managed:'none'});
+assert.equal(field('url').required,true);field('url').value='https://example.invalid/demo';
+field('problem').checked=false;editor.onsubmit(submit);assert.equal(posts.length,0);
+field('review').checked=true;editor.onsubmit(submit);await tick();
+assert.deepEqual(posts.pop(),['api/settings/notify',{kind:'discord',url:'https://example.invalid/demo',on:['review']}]);
+ctx.notifyEditor({kind:'discord',has_url:true,on:['review'],managed:'page'});
+command('Delete').onclick();await tick();assert.equal(posts.pop()[0],'api/settings/notify/delete');
 ctx.passwordEditor();field('old').value='previous demo';field('new').value='new demo password';
 editor.onsubmit(submit);assert.equal(posts.length,0);field('repeat').value=field('new').value;editor.onsubmit(submit);await tick();
 assert.deepEqual(posts.pop(),['api/settings/password',{old:'previous demo',new:'new demo password'}]);
@@ -87,4 +94,11 @@ ctx.closeEditor();assert.equal(field('widget'),undefined);ctx.widget('delete');a
 assert.deepEqual(posts.pop(),['api/settings/api-key',{action:'delete'}]);
 ctx.location.pathname='/nested/scout';await ctx.api('login',{});assert.equal(posts.pop()[0],'scout/login');
 assert.ok(refreshed>0);
+ctx.stable=(node,data,render)=>{node.replaceChildren();render(node)};
+for(const editable of [true,false]){
+  run(`settings={editable:${editable},apps:[],notify:{managed:'file',has_url:true,kind:'ntfy',on:['review']},setup:{api_key:false,password:false}};account()`);
+  assert.equal($('#new').hidden,!editable);
+  assert.equal($('#account').tree.filter(x=>x.tag==='button').length,0);
+}
+status=403;assert.equal((await ctx.api('api/settings')).editable,false);
 console.log('Setup, sign-in, limits, mode, keys, test jobs, notifications, password and URL base: OK');
