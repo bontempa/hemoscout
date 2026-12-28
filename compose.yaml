@@ -1,0 +1,16 @@
+services:
+  hemoscout:
+    image: ghcr.io/bontempa/hemoscout:1
+    ports:
+      - "127.0.0.1:8877:8877"
+    environment:
+      TZ: UTC
+      HEMOSCOUT_HOSTS: hemoscout
+    volumes:
+      - ./config:/config
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=32m
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
