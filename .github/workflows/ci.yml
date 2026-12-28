@@ -1,0 +1,29 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-0.0.25-${{ runner.arch }}-${{ hashFiles('package.lock') }}
+      - name: Install native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 musl-dev gcc
+      - name: Check rules, CLI, server and page
+        run: |
+          source .github/scripts/blood.sh
+          blood check
+          blood lint
+          blood test
+          blood build hemoscout.main --release -o ./hemoscout
+          python3 tests/run_all.py ./hemoscout
+          python3 tests/fake_engine.py ./hemoscout
+          for test in tests/*.mjs; do node "$test"; done

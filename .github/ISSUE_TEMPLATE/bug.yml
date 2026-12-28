@@ -1,0 +1,26 @@
+name: Bug report
+description: Report unexpected behavior with fictional examples.
+body:
+  - type: markdown
+    attributes:
+      value: For vulnerabilities, follow SECURITY.md instead. Remove keys, URLs, personal names and library titles.
+  - type: input
+    id: environment
+    attributes:
+      label: Version, install method and architecture
+      placeholder: 1.0.0, Compose, amd64
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the app type, version, preview or live mode and relevant limits.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What did you expect and what happened instead?
+    validations:
+      required: true
