@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest a change to how hemoscout works.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: Use a fictional example without credentials or private details.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: How should it work in preview and live mode?
+    validations:
+      required: true
