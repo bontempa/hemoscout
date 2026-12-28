@@ -28,25 +28,300 @@ theme(localStorage.theme?localStorage.theme==='light':matchMedia('(prefers-color
 $('#theme').onclick=()=>{theme(!root.classList.contains('light'));localStorage.theme=root.className||'dark'};
 $('#skip').onclick=e=>{e.preventDefault();$('main').focus()};
 let online=false,tab='overview',run=false,serial=0,paging=0,lastPage=null,lastData=null;
+let session={},settings=null;
+const auth=$('#auth'),dialog=$('dialog'),editor=$('#editor'),fields=$('#fields'),commands=$('#commands');
 function display(signed){
-  online=signed;$('form').hidden=signed;
+  online=signed;auth.hidden=signed;
   for(const node of [$('#dashboard'),$('nav'),$('#out')])node.hidden=!signed;
-  if(!signed){serial++;text($('#sync'),'');text($('#notice'),'');lastData=null;clearPages()}
+  if(!signed){
+    serial++;dialog.close();clearEditor();settings=lastData=null;clearPages();
+    text($('#sync'),'');text($('#notice'),'');auth.reset();
+  }
 }
 async function api(path,body){
-  const options={signal:AbortSignal.timeout(10000)};
+  const options={signal:AbortSignal.timeout(20000),cache:'no-store',redirect:'error'};
   if(body){options.method='POST';options.headers={'Content-Type':'application/json','X-Hemoscout':'1'};options.body=JSON.stringify(body)}
-  const res=await fetch(path,options);
-  if(res.status===401){display(false);throw Error('Check your access token and try again.')}
-  if(!res.ok)throw Error((await res.json()).error||'Request failed');
-  if(res.status!==204)return res.json();
+  // A proxy can serve the shell at either /base or /base/.
+  const prefix=location.pathname.endsWith('/')?'':location.pathname.split('/').pop()+'/';
+  const res=await fetch(prefix+path,options);
+  if(path==='api/settings'&&[403,404].includes(res.status))return {editable:false,apps:[],notify:{},setup:{}};
+  if(res.status===401&&online&&path!=='api/settings/password'){
+    display(false);discover();throw Error('Please sign in again.');
+  }
+  if(res.status===429)throw Error('Too many attempts. Try again in 15 minutes.');
+  if(res.status===503)throw Error('Server busy. Try again shortly.');
+  if(path==='login'&&res.status===401)throw Error('Check your '+$('#method').value+' and try again.');
+  const raw=await res.text();
+  const result=raw.trim()?JSON.parse(raw):null;
+  if(!res.ok)throw Error(result?.error||'Request failed. Try again.');
+  return result;
 }
-$('form').onsubmit=async e=>{
-  e.preventDefault();const b=$('form button');b.disabled=true;text(b,'Signing in…');
-  try{await api('/login',{token:$('#token').value.trim()});$('#token').value='';text($('#error'),'');await refresh();if(online)$('nav a[aria-current]').focus()}
-  catch(err){text($('#error'),err.message);$('#token').focus()}finally{b.disabled=false;text(b,'Sign in')}
+function credential(){
+  const token=$('#method').value==='token',input=$('#secret');
+  input.name=token?'token':'password';input.value='';input.minLength=session.setup?10:1;
+  input.autocomplete=session.setup?'new-password':'current-password';
+  text($('#credential'),token?'Access token':session.setup?'New password':'Password');
+  text($('#error'),'');
+}
+$('#method').onchange=credential;
+async function discover(){
+  try{
+    session=await api('api/session');
+    if(session.signed_in&&!session.setup){online=true;return refresh()}
+    display(false);
+    const methods=session.setup?['password']:session.methods;
+    const method=$('#method');method.replaceChildren();
+    for(const m of methods)method.add(new Option(m==='token'?'Access token':'Password',m));
+    method.parentNode.hidden=methods.length<2;credential();
+    text($('#auth h1'),session.setup?'Set up hemoscout':'Sign in');
+    text($('#hint'),session.setup?'Choose a password with at least 10 characters to protect your dashboard.':methods.length?'':'Open hemoscout through your trusted proxy to sign in.');
+    $('#repeat').required=session.setup;$('#repeat').parentNode.hidden=!session.setup;
+    $('#secret').parentNode.hidden=$('#auth button').hidden=!methods.length;
+    text($('#auth button'),session.setup?'Create password':'Sign in');
+  }catch(e){text($('#notice'),'Cannot check your session. Retrying…');setTimeout(discover,5000)}
+}
+auth.onsubmit=async e=>{
+  e.preventDefault();const b=$('#auth button'),label=b.textContent,value=$('#secret').value;
+  if(session.setup&&value!==$('#repeat').value){text($('#error'),'Passwords do not match.');$('#repeat').focus();return}
+  b.disabled=true;text(b,'Signing in…');
+  try{
+    await api(session.setup?'setup':'login',$('#method').value==='token'?{token:value.trim()}:{password:value});
+    auth.reset();text($('#error'),'');await discover();if(online)$('nav a[aria-current]')?.focus();
+  }catch(err){text($('#error'),err.message);$('#secret').focus()}finally{b.disabled=false;text(b,label)}
 };
-$('#out').onclick=async()=>{try{await api('/logout',{});display(false)}catch(e){if(online)text($('#notice'),e.message)}};
+$('#out').onclick=async()=>{try{await api('logout',{});display(false);await discover()}catch(e){if(online)text($('#notice'),e.message)}};
+// Keep the editor outside the polling dashboard. Closing drops all secret fields.
+let revision=0,dirty=false,busy=false;
+function button(parent,label,action,cls=''){
+  const b=add(parent,'button',label,cls);b.type=action?'button':'submit';b.onclick=action;return b;
+}
+function field(parent,name,label,value='',help='',type='text',placeholder=''){
+  const wrap=add(parent,'label'),title=add(wrap,'span',label),select=typeof type==='object';
+  const input=add(wrap,select?'select':'input');input.name=name;
+  if(select){for(const [k,v] of Object.entries(type))input.add(new Option(v,k))}
+  else{input.type=type;input.placeholder=placeholder;input.spellcheck=false;input.autocapitalize='none'}
+  if(type==='checkbox'){input.checked=!!value;wrap.className='check';wrap.prepend(input)}
+  else input.value=Array.isArray(value)?value.join(', '):value??'';
+  if(type==='radio')wrap.prepend(input);
+  if(help){
+    const hint=add(wrap,'span',help,'help');hint.id='help-'+name;
+    title.id='title-'+name;input.setAttribute('aria-labelledby',title.id);input.setAttribute('aria-describedby',hint.id);
+  }
+  return input;
+}
+function feedback(message,error=false){
+  const p=$('#feedback');text(p,message);p.classList.toggle('problem',error);
+  if(error)p.focus();
+}
+function clearEditor(){
+  revision++;dirty=busy=false;fields.replaceChildren();commands.replaceChildren();feedback('');
+  editor.onsubmit=editor.oninput=null;$('#cancel').disabled=false;
+}
+function closeEditor(){dialog.close();clearEditor()}
+function cancel(){if(!busy&&(!dirty||confirm('Discard your unsaved changes?')))closeEditor()}
+$('#cancel').onclick=cancel;dialog.oncancel=e=>{e.preventDefault();cancel()};
+window.onbeforeunload=e=>{if(dirty){e.preventDefault();e.returnValue=''}};
+function begin(title){
+  clearEditor();text($('#editing'),title);text($('#cancel'),'Cancel');
+  editor.oninput=()=>{dirty=true;feedback('')};
+  editor.onsubmit=e=>e.preventDefault();
+}
+function show(){dialog.showModal();dialog.scrollTop=0}
+async function task(label,work){
+  if(busy)return;
+  const id=revision;busy=true;feedback(label);
+  for(const node of all('#editor button'))node.disabled=true;
+  fields.inert=true;
+  try{await work(id)}catch(e){if(id===revision)feedback(e.message,true)}
+  finally{if(id===revision){busy=false;for(const node of all('#editor button'))node.disabled=false}fields.inert=false}
+}
+function send(path,body){
+  return task('Saving…',async id=>{
+    await api('api/settings/'+path,body);
+    if(id!==revision)return;
+    closeEditor();await refresh();
+    if(online){text($('#saved'),'Changes saved.');setTimeout(()=>text($('#saved'),''),4000);if(document.activeElement===document.body)$('main').focus()}
+  });
+}
+function remove(path,message){
+  button(commands,'Delete',()=>{if(confirm(message))send(path+'/delete',{})},'danger');
+}
+function test(path,body){
+  return task('Testing…',async id=>{
+    await api('api/settings/'+path,body);
+    for(let i=0;i<60&&id===revision;i++){
+      await new Promise(done=>setTimeout(done,500));
+      const result=await api('api/settings/test');
+      if(id!==revision)return;
+      if(!result.running){feedback(result.message,!result.ok);$('#feedback').scrollIntoView({block:'nearest'});return}
+    }
+    if(id===revision)feedback('Test timed out. Try again.',true);
+  });
+}
+const kinds={radarr:'Radarr',sonarr:'Sonarr',lidarr:'Lidarr',readarr:'Readarr',whisparr:'Whisparr v2',whisparr3:'Whisparr v3'};
+function limits(parent,a){
+  const more=add(parent,'details');add(more,'summary','More limits');
+  const grid=box=>add(box,'div',null,'pair');
+  const number=(box,key,title,hint,min,max,def)=>{
+    const input=field(box,key,title,a[key],hint,'number',String(def));input.min=min;input.max=max;
+  };
+  const toggle=(box,key,title,hint,def=false)=>field(box,key,title,a[key]??def,hint,'checkbox');
+  const tags=(box,key,title,hint)=>field(box,key,title,a[key],hint,'text','None');
+  add(more,'h3','Schedule');
+  const schedule=grid(more);
+  number(schedule,'every_minutes','Interval (minutes)','Time between runs.',1,525600,30);
+  number(schedule,'queue_limit','Queue limit','Stop at this many downloads. 0 disables it.',0,10000,0);
+  field(schedule,'hours','Search hours',a.hours,'Local time, e.g. 22:00-06:00.','text','All day');
+  field(schedule,'order','Search order',a.order||'random','Which eligible items go first.',{random:'Random',oldest:'Oldest first'});
+  tags(schedule,'only_tags','Include tags','Require any listed tag. Separate with commas.');
+  tags(schedule,'skip_tags','Exclude tags','Skip items with any listed tag.');
+  number(schedule,'grace_hours','Grace period (hours)','Wait after release.',0,8760,6);
+  number(schedule,'hot_window_hours','New release window (hours)','Retry recent releases more often. 0 disables it.',0,8760,0);
+  number(schedule,'hot_every_hours','Retry interval (hours)','Wait between new release searches.',1,8760,2);
+  for(const [pass,title,hint,batch,cap,days] of [
+    ['missing','Missing','Find items without files.',2,4,14],
+    ['cutoff','Below cutoff','Improve files below the quality target.',1,1,21],
+    ['upgrade','Upgrades','Look for better releases even after meeting the target.',1,1,90]]){
+    const box=add(more,'div',null,'pass'),up=pass==='upgrade';
+    if(up)box.dataset.for='outcomes';
+    toggle(box,pass,title,hint,pass==='missing');
+    const row=grid(box);
+    number(row,pass+'_batch','Batch size','Maximum searches per run.',1,up?5:250,batch);
+    number(row,pass+'_per_hour','Hourly limit','Rolling hour. 0 means unlimited.',0,10000,cap);
+    number(row,pass+'_days','Cooldown (days)','Wait before searching again.',up?7:0,3650,days);
+    tags(row,pass+'_skip_tags','Extra excluded tags','Skip these tags for this pass only.');
+    if(!up)toggle(box,pass+'_group','Group searches','Search a whole season, artist or author at once.').parentNode.dataset.for='group';
+    else number(row,'series_window','Series per run','Sonarr series to inspect for upgrades.',1,100,5);
+  }
+  const results=add(more,'div',null,'pass');results.dataset.for='outcomes';
+  toggle(results,'outcomes','Track outcomes','Match searches to grabs and imports.',true);
+  toggle(results,'adaptive','Adaptive searches','Use outcomes to adjust delays and order.');
+  const paths=grid(results);
+  field(paths,'library_root','Library directory',a.library_root,'Read-only path in hemoscout for audio checks.','text','Off');
+  field(paths,'arr_root','App directory',a.arr_root,'Same library as seen by the app.','text','Same path');
+}
+function appBody(inputs){
+  const body={};
+  for(const input of inputs){
+    if(!input.name||input.type==='radio'||input.closest('[hidden]'))continue;
+    const value=input.value.trim();
+    if(input.type==='checkbox')body[input.name]=input.checked;
+    else if(value)body[input.name]=input.type==='number'?Number(value):value;
+  }
+  return body;
+}
+function appEditor(a={}){
+  begin(a.name?'Edit '+a.name:'Add app');
+  const pair=add(fields,'div',null,'pair');
+  const type=field(pair,'type','App type',a.type||'radarr','',kinds);
+  const name=field(pair,'name','Name',a.name,'Use a–z, 0–9 and hyphens.','text','cinema');
+  name.required=true;name.readOnly=!!a.name;name.maxLength=32;name.pattern='[-a-z0-9]+';
+  const url=field(fields,'url','Address',a.url,'Use the address reachable from hemoscout.','url');url.required=true;
+  const key=field(fields,'key','API key','','In your app, open Settings → General.','password');
+  const tls=field(fields,'verify_tls','Verify TLS certificate',a.verify_tls??true,'','checkbox');
+  const mode=add(fields,'fieldset');add(mode,'legend','Search mode');
+  const choices=add(mode,'div',null,'choices');
+  const preview=field(choices,'live','Preview only','false','','radio');
+  const live=field(choices,'live','Send searches','true','','radio');
+  preview.checked=!a.live;live.checked=!!a.live;
+  const hint=add(fields,'p',null,'mode');hint.setAttribute('aria-live','polite');
+  limits(fields,a);
+  function update(){
+    const kind=type.value;
+    url.placeholder='http://'+kind+':'+({radarr:7878,sonarr:8989,lidarr:8686,readarr:8787,whisparr:6969,whisparr3:6969})[kind];
+    key.required=!a.has_key||url.value.trim()!==a.url;
+    key.placeholder=key.required?(a.has_key?'Re-enter key for new address':'Paste API key…'):'Keep saved key';
+    text(hint,live.checked?'Live runs can start downloads. Search limits still apply.':'See matches in Activity without sending searches.');
+    for(const el of all('[data-for]'))el.hidden=el.dataset.for==='group'?['radarr','whisparr3'].includes(kind):!['radarr','sonarr'].includes(kind);
+  }
+  url.oninput=type.onchange=preview.onchange=live.onchange=update;update();
+  button(commands,'Test connection',()=>{
+    if(!url.reportValidity()||!key.reportValidity())return;
+    const body={type:type.value,url:url.value.trim(),verify_tls:tls.checked};
+    if(key.value.trim())body.key=key.value.trim();else body.name=a.name;
+    test('test',body);
+  });
+  button(commands,'Save app',null,'primary');
+  if(a.name)remove('apps/'+a.name,'Delete '+a.name+' from hemoscout and stop its scheduled searches?');
+  editor.onsubmit=e=>{
+    e.preventDefault();const body=appBody(editor.elements);body.live=live.checked;
+    if(!a.name&&settings.apps.some(x=>x.name===body.name)){feedback('That name is in use. Choose another.',true);name.focus();return}
+    send('apps',body);
+  };
+  show();
+}
+$('#new').onclick=$('#first').onclick=()=>appEditor();
+const services={discord:'Discord',ntfy:'ntfy',json:'JSON webhook'};
+function notifyEditor(n){
+  begin('Notifications');
+  const kind=field(fields,'kind','Service',n.kind||'discord','',services);
+  const url=field(fields,'url','Webhook or topic URL','','The saved address stays private.','password',n.has_url?'Keep saved address':'Paste address…');
+  url.required=!n.has_url;
+  add(fields,'h3','Send a message for');
+  const checks=Object.entries({problem:'Problems and recoveries',review:'Downloads awaiting review',import:'Verified imports'}).map(([k,label])=>
+    field(fields,k,label,n.has_url?n.on.includes(k):k==='problem','','checkbox'));
+  function submit(check){
+    if(!url.reportValidity())return;
+    const body={kind:kind.value,on:checks.filter(c=>c.checked).map(c=>c.name)};
+    if(url.value.trim())body.url=url.value.trim();
+    if(!body.on.length){feedback('Choose at least one event.',true);return}
+    if(check)test('notify/test',body);else send('notify',body);
+  }
+  button(commands,'Send test',()=>submit(true));button(commands,'Save notifications',null,'primary');
+  if(n.managed==='page')remove('notify','Remove the saved address and stop all notifications?');
+  editor.onsubmit=e=>{e.preventDefault();submit(false)};show();
+}
+function passwordEditor(){
+  begin('Change password');
+  const old=field(fields,'old','Current password','','','password');old.autocomplete='current-password';old.required=true;
+  const next=field(fields,'new','New password','','At least 10 characters.','password');next.required=true;next.minLength=10;next.autocomplete='new-password';
+  const repeat=field(fields,'repeat','Confirm password','','Other sessions will be signed out.','password');repeat.required=true;repeat.autocomplete='new-password';
+  button(commands,'Change password',null,'primary');
+  editor.onsubmit=e=>{
+    e.preventDefault();if(next.value!==repeat.value){feedback('Passwords do not match.',true);repeat.focus();return}
+    send('password',{old:old.value,new:next.value});
+  };show();
+}
+function widget(action){
+  const create=action==='create';
+  if(!confirm(create?'Create a read-only key? This invalidates any previous widget key.':'Revoke the widget key? Connected widgets and metrics collectors will lose access.'))return;
+  begin('Widget key');show();
+  task('Updating key…',async id=>{
+    const result=await api('api/settings/api-key',{action});
+    if(id!==revision)return;
+    text($('#cancel'),'Done');feedback('');
+    if(create){
+      if(!result?.key)throw Error('No key returned. Try replacing the key.');
+      const key=field(fields,'widget','Copy this key now',result.key,'You cannot view it again. Send it in the X-Api-Key header.');key.readOnly=true;
+      button(commands,'Copy key',async()=>{
+        try{await navigator.clipboard.writeText(key.value);feedback('Copied.')}
+        catch{key.select();feedback('Key selected. Use your device’s Copy command.')}
+      },'primary');
+    }else feedback('Widget key revoked.');
+    refresh();
+  });
+}
+function account(){
+  const {editable,notify:n,setup}=settings;
+  $('#new').hidden=!editable;
+  text($('#access'),editable?'Changes apply as soon as you save.':'Read only. Edit the settings file and restart hemoscout to make changes.');
+  stable($('#account'),settings,f=>{
+    const notify=add(f,'article');add(notify,'h2','Notifications');
+    add(notify,'p',n.has_url?services[n.kind]+' · '+n.on.join(', '):'Get alerts for problems, reviews and imports.');
+    if(editable&&n.managed!=='file')button(notify,n.has_url?'Edit notifications':'Set up notifications',()=>notifyEditor(n));
+    else if(n.managed==='file')add(notify,'p','Managed in the settings file');
+    if(!editable)return;
+    if(setup.api_key!==false){
+      const box=add(f,'article');add(box,'h2','Widget key');add(box,'p','Read-only access to the widget and metrics.');
+      const row=add(box,'div',null,'buttons');
+      button(row,setup.has_api_key?'Replace key':'Create key',()=>widget('create'));
+      if(setup.has_api_key!==false)button(row,'Revoke key',()=>widget('delete'));
+    }
+    if(setup.password){
+      const box=add(f,'article');add(box,'h2','Password');add(box,'p','Changing it signs out other sessions.');button(box,'Change password',passwordEditor);
+    }
+  });
+}
 const colours=['var(--accent)','var(--blue)','var(--good)','var(--amber)'];
 const colour=i=>colours[i%colours.length];
 function options(el,values,blank){
@@ -62,7 +337,7 @@ async function act(app,verb){
   if(run||lastData?.running)return;
   if(verb==='run'&&app.live&&!confirm('Run '+app.app+' now? This can start searches outside scheduled hours.'))return;
   run=true;text($('#notice'),'');serial++;
-  try{await api('/api/apps/'+app.app+'/'+verb,{});await refresh();setTimeout(()=>{if(online)refresh()},1100)}
+  try{await api('api/apps/'+app.app+'/'+verb,{});await refresh();setTimeout(()=>{if(online)refresh()},1100)}
   catch(e){if(online)text($('#notice'),e.message)}finally{run=false}
 }
 function card(a,i,data){
@@ -72,7 +347,7 @@ function card(a,i,data){
   node.style.setProperty('--series',colour(i));
   node.style.setProperty('--dot',a.error?'var(--accent)':a.paused||!a.checked?'var(--amber)':'var(--good)');
   set('small',a.kind+(a.paused?' · Paused':''));set('h2',a.app);
-  set('.badge',a.live?'Live':'Log only');node.querySelector('.badge').classList.toggle('log',!a.live);
+  set('.badge',a.live?'Live':'Preview only');node.querySelector('.badge').classList.toggle('log',!a.live);
   set('.problem',a.error||(!a.ok&&a.checked?'Last run failed. See Activity.':''));
   node.querySelectorAll('strong').forEach((n,k)=>text(n,a.checked?num([a.missing,a.cutoff,a.waiting][k]):'—'));
   const passes=Object.values(a.limits).filter(p=>p.on),cap=passes.some(p=>!p.cap)?Infinity:passes.reduce((sum,p)=>sum+p.cap,0);
@@ -80,8 +355,12 @@ function card(a,i,data){
   node.querySelector('i').style.width=(cap?Math.min(100,100*a.searched_hour/cap):0)+'%';
   set('.times span:first-child b',a.checked?when(a.checked):'Never');
   set('.times span:last-child b',a.paused?'Paused':a.next>data.now?when(a.next):'Due');
-  const [start,pause]=node.querySelectorAll('button');
-  text(start,data.running?.what==='run'&&data.running.app===a.app?'Running…':'Run now');text(pause,a.paused?'Resume':'Pause');
+  const [start,pause,edit]=node.querySelectorAll('button');
+  const config=settings?.apps.find(x=>x.name===a.app);
+  edit.hidden=!settings?.editable||config?.managed!=='page';edit.onclick=()=>appEditor(config);
+  edit.setAttribute('aria-label','Edit '+a.app);
+  set('.guidance',a.live?'':edit.hidden?'Preview only. Set live = yes in the settings file to send searches.':'Review matches in Activity. To go live, choose Edit → Send searches.');
+  text(start,data.running?.what==='run'&&data.running.app===a.app?'Running…':a.live?'Run now':'Run preview');text(pause,a.paused?'Resume':'Pause');
   for(const b of [start,pause]){b.setAttribute('aria-disabled',!!data.running);b.setAttribute('aria-label',b.textContent+' · '+a.app)}
   start.onclick=()=>act(a,'run');pause.onclick=()=>act(a,a.paused?'resume':'pause');
 }
@@ -123,20 +402,25 @@ function insights(f,a){
   for(const sample of r.samples)add(box,'p',sample.tracks.join(' · ')+' — 5.1 / 7.1: '+sample.surround);
 }
 function summary(d,review){
+  const empty=!d.apps.length&&settings?.editable;
+  $('#cards').classList.toggle('single',d.apps.length===1);
+  $('#welcome').hidden=!empty;$('.lead').hidden=!!empty;
+  $('.bottom').hidden=!d.apps.length&&!d.tidy.length;$('#graph').hidden=!d.apps.length;
+  $('#which').hidden=!d.apps.length;
   stable($('#insights'),d.apps,f=>d.apps.forEach(a=>insights(f,a)));
   const errors=d.apps.filter(a=>a.error||a.checked&&!a.ok).length+d.tidy.filter(j=>j.checked&&!j.ok||!j.checked&&j.summary&&!j.ok).length;
   const active=d.apps.filter(a=>!a.paused),live=active.filter(a=>a.live).length;
   const pending=active.some(a=>!a.checked);
   const overdue=active.some(a=>a.next&&a.next+60<d.now);
-  const headline=d.warning|| (errors?'Check the last run':d.running?'Running '+d.running.app+'…':review.length?'Some downloads need a decision':!d.apps.length?'No search apps configured':!active.length?'All apps are paused':pending?'Waiting for the first run':overdue?'A scheduled run is overdue':!live?'Logging only. No searches will be sent.':'Searches are on schedule');
+  const headline=d.warning|| (errors?'Check the last run':d.running?'Running '+d.running.app+'…':review.length?'Some downloads need a decision':!d.apps.length?'No search apps configured':!active.length?'All apps are paused':pending?'Waiting for the first run':overdue?'A scheduled run is overdue':!live?'Preview only. No searches will be sent.':'Searches are on schedule');
   text($('#verdict'),headline);
-  text($('#detail'),[live+' live',(active.length-live)+' log only',(d.apps.length-active.length)+' paused',review.length?num(review.length)+' to review':''].filter(Boolean).join('  ·  '));
+  text($('#detail'),[live+' live',(active.length-live)+' in preview',(d.apps.length-active.length)+' paused',review.length?num(review.length)+' to review':''].filter(Boolean).join('  ·  '));
   text($('#asof'),'Updated '+clock.format(d.now*1000));
   d.apps.forEach((a,i)=>card(a,i,d));while($('#cards').childElementCount>d.apps.length)$('#cards').lastChild.remove();
   const names=d.apps.map(a=>a.app);options($('#app'),names,true);options($('#which'),names,false);
   $('#jobs').hidden=!d.tidy.length;
   stable($('#tidy'),d.tidy,f=>{for(const j of d.tidy){
-    const box=add(f,'div'),row=add(box,'div',null,'row');add(row,'h3',j.job+' · '+(j.live?'Live':'Log only'));add(row,'span',when(j.checked));
+    const box=add(f,'div'),row=add(box,'div',null,'row');add(row,'h3',j.job+' · '+(j.live?'Live':'Preview only'));add(row,'span',when(j.checked));
     add(box,'span',j.summary||(j.checked?'No details':'Not checked yet'),j.ok||!j.checked&&!j.summary?'':'problem');
   }});
   stable($('#chart'),d.days,f=>{
@@ -153,14 +437,20 @@ function summary(d,review){
     const total=d.days.filter(x=>x.app===name).reduce((n,x)=>n+x.searched,0);
     const key=add(f,'span',name,'key');key.style.setProperty('--dot',colour(i));add(key,'b',num(total));
   }));
-  stable($('#limits'),d.apps.map(a=>[a.app,a.every_minutes,a.limits]),f=>{for(const a of d.apps){
-    const box=add(f,'article');add(box,'h2',a.app);add(box,'p',a.kind+' · Every '+num(a.every_minutes)+' min');
+  stable($('#limits'),[settings,d.apps.map(a=>[a.app,a.every_minutes,a.limits])],f=>{for(const a of d.apps){
+    const box=add(f,'article'),headRow=add(box,'div',null,'row'),config=settings?.apps.find(x=>x.name===a.app);
+    add(headRow,'h2',a.app);add(headRow,'span',a.live?'Live':'Preview only',a.live?'badge':'badge log');
+    add(box,'p',a.kind+' · Every '+num(a.every_minutes)+' min');
+    if(config)add(box,'p',config.url);
     const head=add(box,'div',null,'limit');for(const col of ['Pass','Batch','Per hour','Cooldown'])add(head,'span',col);
     for(const [kind,p] of Object.entries(a.limits)){
       const row=add(box,'div',null,'limit');add(row,'b',kind);if(!p.on){add(row,'span','Off');continue}
       for(const v of [num(p.batch),p.cap?num(p.cap):'No cap',num(p.cooldown_days)+' d'])add(row,'span',v);
     }
+    if(settings?.editable&&config?.managed==='page')button(box,'Edit '+a.app,()=>appEditor(config));
+    else add(box,'p','Managed in the settings file');
   }});
+  account();
   text($('footer'),'hemoscout · '+d.version);
 }
 function entries(node,rows,mode){
@@ -186,7 +476,7 @@ async function activity(more=false){
   const id=++paging,params=new URLSearchParams();
   for(const k of ['app','kind','action'])params.set(k,$('#'+k).value);
   if(titleFilter)params.set('title',titleFilter);
-  const eventsUrl=()=>'/api/events?'+params.toString().replaceAll('+','%20');
+  const eventsUrl=()=>'api/events?'+params.toString().replaceAll('+','%20');
   if(more&&lastPage){
     const end=lastPage.at(-1).at;params.set('before',end+1);params.set('skip',lastPage.filter(x=>x.at===end).length);
   }
@@ -217,14 +507,14 @@ function navigate(){
 async function refresh(){
   const id=++serial;
   try{
-    const [d,review]=await Promise.all([api('/api/overview'),api('/api/review')]);
+    const [d,review,config]=await Promise.all([api('api/overview'),api('api/review'),api('api/settings')]);
     if(id!==serial)return;
-    display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan;
+    settings=config;display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan||session.proxy;
     $('nav a[href="#review"]').hidden=!review.length;text($('#count'),review.length);
     navigate();summary(d,review);
     if(tab==='review')entries($('#items'),review,'items');
     if(tab==='waiting'){
-      const name=$('#which').value,items=name?await api('/api/waiting/'+name):[];
+      const name=$('#which').value,items=name?await api('api/waiting/'+name):[];
       if(id!==serial)return;entries($('#wait'),items,'wait');
     }
     if(tab==='activity')await activity();
@@ -242,6 +532,6 @@ $('#title').onchange=()=>{titleFilter=$('#title').value;clearPages();refresh()};
 all('.filters select').forEach(el=>el.onchange=()=>{if(el.id!=='which')clearPages();refresh()});
 window.onhashchange=()=>{if(online){navigate();window.scrollTo(0,0);refresh()}};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&online)refresh()});
-async function poll(){if(!document.hidden&&(online||$('form').hidden))await refresh();setTimeout(poll,lastData?.running?1500:10000)}
-poll();
+async function poll(){if(!document.hidden&&online)await refresh();setTimeout(poll,lastData?.running?1500:10000)}
+discover();setTimeout(poll,10000);
 </script></body></html>"##
