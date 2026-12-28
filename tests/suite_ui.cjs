@@ -43,7 +43,9 @@ const views={overview:'#cards article',activity:'#events .entry',waiting:'#wait 
       await click('#new');await el('#fields [name=name]').fill('sample');await el('#fields [name=url]').fill('http://sample:7878');
       await el('#fields [name=key]').fill('fictional');await click('#commands .hc-primary');await edit('sample');
       await click('#commands .hc-danger');await click(ask+' button:first-child');assert.equal(deletes,0);
-      await el(ask).waitFor({state:'detached'});await el('#commands .hc-danger').evaluate(b=>{b.click();b.click()});
+      // close() removes [open] before the close event releases the confirmation guard.
+      await el('dialog:not(.editor)').waitFor({state:'detached'});
+      await el('#commands .hc-danger').evaluate(b=>{b.click();b.click()});
       assert.equal(await el(ask).count(),1);await el(ask+' .hc-danger').evaluate(b=>{b.click();b.click()});
       await page.getByRole('button',{name:'Edit sample'}).waitFor({state:'detached'});
       await click('#out');await visible('#secret');await fit();await el('#secret').fill('only fictional');await click('#auth button');
