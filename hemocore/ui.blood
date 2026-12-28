@@ -294,9 +294,12 @@ function nav(mount, items) {
     more.classList.toggle('hc-phone', !shown.some(x => x.more));
     more.hidden = fits;
     if (fits) close();
-    // More carries the alerts of the views it hides at this width.
-    const inside = shown.filter(x => alerts.has(x.id) && (x.more || phone.matches && !fits && bar.indexOf(x) >= 4)).map(x => alerts.get(x.id));
+    // More stands for the views it hides at this width: their alerts, and the open one.
+    const within = shown.filter(x => x.more || phone.matches && !fits && bar.indexOf(x) >= 4);
+    const inside = within.filter(x => alerts.has(x.id)).map(x => alerts.get(x.id));
     mark(more.lastChild, inside.reduce((n, x) => n + x.value, 0) || '', inside.some(x => x.tone === 'bad') ? 'bad' : inside[0]?.tone);
+    if (within.some(x => x.id === current)) more.setAttribute('aria-current', 'true');
+    else more.removeAttribute('aria-current');
   }
   function select(id) {
     current = id;
@@ -304,9 +307,7 @@ function nav(mount, items) {
       if (key === id) a.setAttribute('aria-current', 'page');
       else a.removeAttribute('aria-current');
     }
-    const item = items.find(x => x.id === id);
-    if (item?.more) more.setAttribute('aria-current', 'true');
-    else more.removeAttribute('aria-current');
+    layout();
     close();
   }
   for (const item of items) {
