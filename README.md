@@ -1,11 +1,15 @@
 # <img src="docs/logo.svg" width="42" alt=""> hemoscout
 
-**Fill the gaps in your Radarr, Sonarr, Lidarr, Readarr and Whisparr libraries, a few searches at a time, without using up your indexer limits.**
+Schedule backlog searches for Radarr, Sonarr, Lidarr, Readarr and Whisparr. Set a search budget and preview the backlog before sending any searches.
 
 [![CI](https://github.com/bontempa/hemoscout/actions/workflows/ci.yml/badge.svg)](https://github.com/bontempa/hemoscout/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bontempa/hemoscout)](https://github.com/bontempa/hemoscout/releases)
 [![Image](https://img.shields.io/badge/ghcr.io-hemoscout-blue)](https://github.com/bontempa/hemoscout/pkgs/container/hemoscout)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-green)](LICENSE)
+
+[Hemo Suite](https://github.com/bontempa/hemo-suite) · [Hemodock](https://github.com/bontempa/hemodock) · [Hemofiles](https://github.com/bontempa/hemofiles) · [HemoGate](https://github.com/bontempa/hemogate) · [Hemoscout](https://github.com/bontempa/hemoscout) · [Hemovane](https://github.com/bontempa/hemovane)
+
+[Start with Docker Compose](#start-with-docker-compose) · [How search limits work](#how-limits-work)
 
 ![Overview with example libraries, recent searches and waiting counts](docs/overview.png)
 
