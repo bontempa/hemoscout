@@ -48,7 +48,8 @@ const views={overview:'#cards article',activity:'#events .entry',waiting:'#wait 
       await el('#commands .hc-danger').evaluate(b=>{b.click();b.click()});
       assert.equal(await el(ask).count(),1);await el(ask+' .hc-danger').evaluate(b=>{b.click();b.click()});
       await page.getByRole('button',{name:'Edit sample'}).waitFor({state:'detached'});
-      await click('#out');await visible('#secret');await fit();await el('#secret').fill('only fictional');await click('#auth button');
+      await click('#out');await page.getByRole('heading',{name:'Sign in',exact:true}).waitFor();
+      await visible('#secret');await fit();await el('#secret').fill('only fictional');await click('#auth button');
       await visible('#limits article');assert.equal(deletes,1);assert.deepEqual(errors,[]);
       console.log(theme,width,'OK');await page.close();
     }

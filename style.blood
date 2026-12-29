@@ -22,7 +22,7 @@ strong{display:block;font-size:clamp(21px,2vw,27px);letter-spacing:-.7px;line-he
 #legend{flex-wrap:wrap;gap:8px 22px}.key{gap:4px}.key:before{flex:none;margin-right:3px}
 #tidy>div{padding:11px 0;border-bottom:1px solid var(--divider)}#tidy>div:last-child{border:0;padding-bottom:0}
 #tidy .row{margin-bottom:3px}
-.filters{flex-wrap:wrap}#more{margin-top:14px}
+.filters{flex-wrap:wrap}.filters :is(select,.hc-find){min-width:0}#more{margin-top:14px}
 .entry,.limit{display:grid;grid-template-columns:145px 1fr 2fr 2fr;align-items:center;padding:12px 0;gap:14px;border-bottom:1px solid var(--divider)}
 .entry{content-visibility:auto;contain-intrinsic-size:auto 52px}.entry:last-child,.limit:last-child{border:0}
 .entry b,.entry span{display:block}.entry .error{color:var(--red)}.entry .searched{color:var(--green)}

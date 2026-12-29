@@ -352,7 +352,8 @@ function options(el,values,blank){
   if(values.includes(old))el.value=old;
 }
 options($('#kind'),['missing','cutoff','upgrade','cycle','queue','health','lists'],true);
-options($('#action'),['searched','would-search','skipped','done','would-do','error','info'],true);
+const actions={searched:'Search sent','would-search':'Search preview',skipped:'Skipped',done:'Completed','would-do':'Housekeeping preview',error:'Errors',info:'Information'};
+for(const [value,label] of Object.entries(actions))$('#action').add(new Option(label,value));
 async function act(app,verb){
   if(run||asking||lastData?.running)return;
   if(verb==='run'&&app.live&&!await ask({title:'Run '+app.app+' now?',note:'This can start searches outside scheduled hours.',accept:'Run now'}))return;
@@ -472,9 +473,9 @@ function summary(d,review){
   account();
   text($('footer'),'hemoscout · '+d.version);
 }
-function entries(node,rows,mode){
-  stable(node,rows,f=>{
-    if(!rows.length){add(f,'div',mode==='wait'?'No waiting items in the last run.':mode==='items'?'Nothing needs a decision.':'No matching activity.','hc-empty');return}
+function entries(node,rows,mode,empty){
+  stable(node,[rows,empty],f=>{
+    if(!rows.length){add(f,'div',mode==='wait'?'No waiting items in the last run.':mode==='items'?'Nothing needs a decision.':empty,'hc-empty');return}
     for(const x of rows){
       const line=add(f,'div',null,'entry');
       if(mode==='events'){
@@ -490,11 +491,20 @@ function entries(node,rows,mode){
     }
   });
 }
-function clearPages(){paging++;lastPage=null;$('#more').hidden=true;$('#events').replaceChildren();keys.delete($('#events'))}
+const activityFilters=['app','kind','action'].map(k=>$('#'+k)),titleInput=$('#title'),clearFilters=$('#clear-filters');
+let titleFilter='';
+function updateClear(){clearFilters.disabled=!(titleInput.value||titleFilter||activityFilters.some(el=>el.value))}
+function clearPages(){
+  paging++;lastPage=null;$('#more').hidden=true;$('#events').replaceChildren();keys.delete($('#events'));
+  text($('#activity-status'),'');
+}
+function applyActivityFilters(){updateClear();clearPages();refresh()}
 async function activity(more=false){
   const id=++paging,params=new URLSearchParams();
-  for(const k of ['app','kind','action'])params.set(k,$('#'+k).value);
+  for(const el of activityFilters)params.set(el.id,el.value);
   if(titleFilter)params.set('title',titleFilter);
+  const filtered=[...params.values()].some(Boolean);
+  updateClear();
   const eventsUrl=()=>'api/events?'+params.toString().replaceAll('+','%20');
   if(more&&lastPage){
     const end=lastPage.at(-1).at;params.set('before',end+1);params.set('skip',lastPage.filter(x=>x.at===end).length);
@@ -515,7 +525,10 @@ async function activity(more=false){
     }
   }
   lastPage=more?[...lastPage,...result.events]:result.events;
-  entries($('#events'),lastPage,'events');$('#more').hidden=!result.more;
+  const count=lastPage.length;
+  entries($('#events'),lastPage,'events',filtered?'No matching activity. Change or clear your filters.':'No activity recorded yet.');
+  $('#more').hidden=!result.more;
+  text($('#activity-status'),count?num(count)+(count===1?' event shown':' events shown'):filtered?'No matches':'No events');
 }
 function navigate(){
   const name=location.hash.slice(1);
@@ -546,9 +559,20 @@ async function refresh(){
   }
 }
 $('#more').onclick=()=>activity(true).catch(e=>{if(online)text($('#notice'),e.message)});
-let titleFilter='';
-$('#title').onchange=()=>{titleFilter=$('#title').value;clearPages();refresh()};
-all('.filters select').forEach(el=>el.onchange=()=>{if(el.id!=='which')clearPages();refresh()});
+function applyTitle(){
+  if(titleFilter===titleInput.value)return;
+  titleFilter=titleInput.value;applyActivityFilters();
+}
+titleInput.oninput=updateClear;
+titleInput.onchange=applyTitle;
+titleInput.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();applyTitle()}};
+for(const el of activityFilters)el.onchange=applyActivityFilters;
+$('#which').onchange=()=>refresh();
+clearFilters.onclick=()=>{
+  titleInput.value=titleFilter='';
+  for(const el of activityFilters)el.value='';
+  titleInput.focus();applyActivityFilters();
+};
 window.onhashchange=()=>{if(online){navigate();window.scrollTo(0,0);refresh()}};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&online)refresh()});
 async function poll(){if(!document.hidden&&online)await refresh();setTimeout(poll,lastData?.running?1500:10000)}

@@ -125,6 +125,11 @@ def post(path, data):
     return settings()
 
 
+class PreviewServer(ThreadingHTTPServer):
+    # Browser polling and sign-in refresh can open several connections at once.
+    request_queue_size = 32
+
+
 class Preview(BaseHTTPRequestHandler):
     def reply(self, data, status=200, html=False):
         body = (data if html else json.dumps(data)).encode()
@@ -192,4 +197,8 @@ if __name__ == '__main__':
         for i in range(72):
             name = 'archive' if i%7==2 else ['cinema','series'][i%2]
             events.append(event(name, TITLES[i%len(TITLES)], now-125-i*267, 'cutoff' if i%4==3 else 'missing'))
-    ThreadingHTTPServer(('127.0.0.1', args.port), Preview).serve_forever()
+        events[:0] = [dict(app='series', kind='missing', label='Paper Moon Circuit', at=now-60,
+                           trigger='scheduled', action='error', reason='Search command timed out'),
+                      dict(app='', kind='queue', label='', at=now-90, trigger='scheduled',
+                           action='error', reason='Queue could not be read')]
+    PreviewServer(('127.0.0.1', args.port), Preview).serve_forever()
