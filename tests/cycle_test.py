@@ -134,6 +134,24 @@ class Cycle(Case):
         self.assertEqual(len(calls(self.r, "queue")), 2)
         self.assertTrue(any(e["action"] == "info" and "queue" in e["reason"].lower() for e in self.lines()))
 
+    def test_recovered_queue_count_still_enforces_cap(self):
+        self.configure(queue_limit=2, cutoff="yes", upgrade="yes")
+        self.r.data[M] = [movie(1)]
+        self.r.data[C] = [movie(2, hasFile=True)]
+        self.r.data["queue"] = [dict(id=20, movieId=90), dict(id=21, movieId=91)]
+        self.r.fault["queue"] = [500]
+        self.run_app()
+        self.commands([])
+        self.assertEqual([q["pageSize"] for q in calls(self.r, "queue")], ["1", "100"])
+        self.assertIn("download queue 2/2", self.lines()[-1]["reason"])
+        self.assertFalse(calls(self.r, C))
+        self.assertEqual(self.ledger(), [])
+
+        self.r.data["queue"].pop()
+        self.r.fault["queue"] = [500]
+        self.run_app()
+        self.commands([1, 2])
+
     def test_last_queue_page_is_checked_once(self):
         self.r.data["queue"] = [dict(id=i, movieId=i + 100) for i in range(1200)] + [dict(id=1201, movieId=1)]
         self.r.data[M] = [movie(i) for i in (1, 2, 3)]

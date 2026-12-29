@@ -1,17 +1,38 @@
 namespace hemoscout
 
 test "scheduler picks the oldest due start; pausing an app never pauses a job of the same name" {
-    let tasks: Vec<Task> = [Task { start: Start { what: "run", app: "queue", at: 100 }, live: true, interval: 60 },
-                 Task { start: Start { what: "tidy", app: "queue", at: 120 }, live: false, interval: 60 }]
-    assert !due_index(tasks,[],159).is_some()
-    assert (due_index(tasks,[],160) ?? 9) == 0
-    assert !due_index(tasks,["queue"],179).is_some()
-    assert (due_index(tasks,["queue"],180) ?? 9) == 1
-    assert (due_index(tasks,[],200) ?? 9) == 0
-    tasks[0].start.at = 200
-    assert (due_index(tasks,[],200) ?? 9) == 1
-    tasks[1].start.at = std.u64.MAX
-    assert !due_index(tasks,[],201).is_some()
+    provide { std.sys.Clock.Fixed } {
+        let tasks: Vec<Task> = [Task { start: Start { what: "run", app: "queue", at: 100 }, live: true, interval: 60 },
+                     Task { start: Start { what: "tidy", app: "queue", at: 120 }, live: false, interval: 60 }]
+        assert !due_index(tasks,[],159).is_some()
+        assert (due_index(tasks,[],160) ?? 9) == 0
+        assert !due_index(tasks,["queue"],179).is_some()
+        assert (due_index(tasks,["queue"],180) ?? 9) == 1
+        assert (due_index(tasks,[],200) ?? 9) == 0
+        tasks[0].start.at = 200
+        assert (due_index(tasks,[],200) ?? 9) == 1
+        tasks[1].start.at = std.u64.MAX
+        assert !due_index(tasks,[],201).is_some()
+    }
+}
+
+test "daily run overdue at noon waits for the next window rather than consuming its interval" {
+    provide { std.sys.Clock.Fixed } {
+        let noon: u64 = 86400 + 12 * 3600
+        let tasks: Vec<Task> = [Task { start: Start { what: "run", app: "films", at: 12 * 3600 }, interval: 86400, live: true, hours: "02:00-03:00" }]
+        let next = 2 * 86400 + 2 * 3600
+        assert next_eligible(tasks[0],noon) == next
+        assert !due_index(tasks,[],next-1).is_some()
+        assert (due_index(tasks,[],next) ?? 9) == 0
+        assert !due_index(tasks,["films"],next).is_some()
+        assert !due_index(tasks,[],next+3600).is_some()
+        tasks[0].start.at = next
+        assert next_eligible(tasks[0],next+1) == next + 86400
+        tasks[0].start.at = 0
+        tasks[0].hours = "22:00-06:00"
+        assert next_eligible(tasks[0],noon) == 86400 + 22 * 3600
+        assert next_eligible(tasks[0],2 * 86400 + 59) == 2 * 86400 + 59
+    }
 }
 
 test "activity keeps reverse file order within a second and filters before counting" {

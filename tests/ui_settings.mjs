@@ -68,6 +68,18 @@ assert.deepEqual(posts.pop(),['api/settings/test',{name:'series',type:'sonarr',u
 assert.equal(toasts.pop(),'Demo answered');
 field('url').value+='2';field('url').oninput();assert.equal(field('key').required,true);
 command('Test connection').onclick();assert.equal(posts.length,0);
+assert.match(field('key').placeholder,/address/);
+editor.onsubmit(submit);assert.equal(posts.length,0);
+field('url').value=original.url+'/';field('url').oninput();assert.equal(field('key').required,false);
+field('url').value=original.url;
+field('type').value='radarr';field('type').onchange();assert.equal(field('key').required,true);
+assert.match(field('key').placeholder,/type/);
+command('Test connection').onclick();editor.onsubmit(submit);assert.equal(posts.length,0);
+field('type').value=original.type;field('type').onchange();assert.equal(field('key').required,false);
+field('verify_tls').checked=false;field('verify_tls').onchange();assert.equal(field('key').required,true);
+assert.match(field('key').placeholder,/TLS/);
+command('Test connection').onclick();editor.onsubmit(submit);assert.equal(posts.length,0);
+field('verify_tls').checked=true;field('verify_tls').onchange();assert.equal(field('key').required,false);
 field('url').value=original.url;field('url').oninput();field('missing_batch').value='8';field('missing_group').checked=true;
 editor.elements.find(n=>n.name==='live'&&n.value==='true').checked=true;
 editor.onsubmit(submit);await tick();body=posts.pop()[1];assert.equal(body.live,true);assert.equal(body.missing_batch,8);
@@ -76,6 +88,13 @@ for(const kind of ['lidarr','readarr','whisparr','whisparr3']){
   ctx.appEditor({...original,type:kind});const payload=ctx.appBody(editor.elements);
   assert.equal('missing_group' in payload,kind!=='whisparr3');assert.ok(!('upgrade' in payload));assert.ok(!('adaptive' in payload));
 }
+ctx.appEditor({...original,verify_tls:false});
+field('verify_tls').checked=true;field('verify_tls').onchange();assert.equal(field('key').required,false);
+ctx.appEditor({...original,type:'lidarr',hours:'01:00-02:00',outcomes:false,every_minutes:47});
+field('hours').value='';field('only_tags').value='';field('every_minutes').value='';
+body=ctx.appBody(editor.elements);assert.ok(!('outcomes' in body));
+assert.equal(body.hours,'');assert.equal(body.only_tags.length,0);
+assert.equal(body.every_minutes,30);
 editor.oninput();accept=false;await ctx.cancel();assert.ok(field('url'));
 assert.equal(questions.pop().accept,'Discard');
 await command('Delete').onclick();assert.equal(posts.length,0);

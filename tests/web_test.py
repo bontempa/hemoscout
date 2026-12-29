@@ -477,6 +477,32 @@ class Web(Case):
             time.sleep(3)
             self.assertFalse(self.r.calls or self.s.calls)
 
+    def test_scheduler_defers_overdue_run_to_next_search_window(self):
+        self.setup_server()
+        self.env["TZ"] = "UTC"
+        start = (now() // 60 + 3) * 60
+        hours = "-".join(time.strftime("%H:%M", time.gmtime(t)) for t in (start, start + 60))
+        self.cfg.write_text(self.cfg.read_text().replace("every_minutes = 17", f"every_minutes = 1440\nhours = {hours}"))
+        state = [dict(what="run", app="radarr", at=now() - 86460)]
+        self.seed([state], "schedule.json")
+        with self.serving(restart=True, wait=False):
+            self.assertEqual(self.get()["apps"][0]["next"], start)
+            time.sleep(1.1)
+            self.assertEqual(self.read("schedule.json"), state)
+            self.assertFalse(self.r.calls)
+            self.assertFalse((self.state / "status-radarr.json").exists())
+            self.request(APP + "run", 202, "POST", body=b"{}")
+            until(lambda: (self.state / "status-radarr.json").exists() and self.get()["running"] is None)
+            self.assertTrue(self.r.calls)  # manual launch still bypasses the window
+        open_hours = "-".join(time.strftime("%H:%M", time.gmtime(now() + dt)) for dt in (-120, 300))
+        self.cfg.write_text(self.cfg.read_text().replace(f"hours = {hours}", f"hours = {open_hours}"))
+        self.seed([state], "schedule.json")
+        self.r.calls.clear()
+        with self.serving(restart=True, wait=False):
+            until(lambda: self.r.calls and self.get()["running"] is None)
+            self.assertEqual(self.lines()[-1]["trigger"], "scheduled")
+            self.assertGreater(self.read("schedule.json")[0]["at"], state[0]["at"])
+
     def test_spares_slow_deadline_and_clean_term(self):
         with ExitStack() as peers:
             with self.serving():
@@ -664,6 +690,25 @@ class Web(Case):
             self.assertFalse(key_file.exists())
             self.assertFalse((self.root / "keys/notify.url").exists())
             self.assertEqual(len(self.get()["apps"]), 1)
+
+    def test_settings_edit_preserves_omitted_lidarr_values(self):
+        api = "/api/settings"
+        app = dict(name="music", type="lidarr", url=self.url + "/lidarr")
+        with self.serving(extra="web_settings = yes\n"):
+            self.post_json(api + "/apps", dict(app, key=self.credential, outcomes=False,
+                           skip_tags=["keep"], hours="01:00-02:00"), auth=True)
+            self.post_json(api + "/apps", dict(app, every_minutes=47), auth=True)
+            row = self.get(api)["apps"][-1]
+            self.assertFalse(row["outcomes"])
+            self.assertEqual((row["hours"], row["skip_tags"]), ("01:00-02:00", ["keep"]))
+        with self.serving(restart=True, wait=False):
+            row = self.get(api)["apps"][-1]
+            self.assertEqual(row["every_minutes"], 47)
+            self.assertFalse(row["outcomes"])
+            self.post_json(api + "/apps", dict(app, outcomes=True, library_root="", hours="", skip_tags=[]), auth=True)
+            row = self.get(api)["apps"][-1]
+            self.assertTrue(row["outcomes"])
+            self.assertEqual((row["library_root"], row["hours"], row["skip_tags"]), ("", "", []))
 
     def test_init_links_readonly_and_duplicate_sections(self):
         path = self.root / "new/sub/config"

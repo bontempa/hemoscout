@@ -127,6 +127,30 @@ class Tidy(Case):
             self.unchanged()
             self.assertTrue(any(e["kind"] == "queue" and e["action"] == "would-do" for e in self.lines()))
 
+    def test_blocklist_leaves_review_after_uncertain_replacement(self):
+        self.job("queue", QUEUE)
+        self.r.data["queue"] = [queued(4, "broken archive"), queued(5, "broken archive")]
+        self.r.fault["command"] = ["half"]  # request reaches Arr; response is incomplete
+        self.tidy("queue", code=1)
+        self.assertEqual(self.r.data["queue"], [])
+        self.assertEqual(
+            [(method, path, body and body["movieIds"]) for method, path, _, body in self.r.writes],
+            [("DELETE", "queue/4", None), ("POST", "command", [4]),
+             ("DELETE", "queue/5", None), ("POST", "command", [5])],
+        )
+        (row,) = json.loads(self.cli("review")[0])
+        self.assertEqual((row["qid"], row["status"]), (4, "pending"))
+        self.assertRegex(" ".join(row["messages"]), r"movie 4.*Radarr")
+
+        writes = self.r.writes[:]
+        self.tidy("queue")
+        self.assertEqual(json.loads(self.cli("review")[0]), [row])
+        self.assertEqual(self.r.writes, writes)
+        self.cli("review", row["key"], "handled", "Confirmed in Arr")
+        self.tidy("queue")
+        self.assertEqual(json.loads(self.cli("review")[0]), [])
+        self.assertEqual(self.r.writes, writes)
+
     def test_sonarr_only_one_clean_matching_file_two_tries(self):
         self.job("queue", QUEUE)
         self.s.data["queue"] = [queued(i, MATCH, True) for i in range(1, 8)] + [queued(8, "other", True)]
@@ -350,6 +374,20 @@ class Tidy(Case):
         self.assertIn("health: the scheduled job did not finish", self.check(1))
         self.assertFalse(self.check(1))
         self.tidy("health")
+        self.assertFalse(self.check())
+
+    def test_check_reports_first_run_without_status_after_grace(self):
+        self.state.mkdir(mode=0o700)
+        schedule = self.state / "schedule.json"
+        schedule.write_text(json.dumps([dict(what="run", app="radarr", at=0)]))
+        self.assertFalse(self.check())
+        schedule.write_text(json.dumps([dict(what="run", app="radarr", at=now() - 60)]))
+        self.assertFalse(self.check())
+        schedule.write_text(json.dumps([dict(what="run", app="radarr", at=now() - 900),
+                                        dict(what="run", app="removed", at=now() - 900)]))
+        self.assertEqual(self.check(1), "radarr: the scheduled job did not finish")
+        self.assertFalse(self.check(1))  # unchanged warning is not printed twice
+        self.cli("run", "radarr")
         self.assertFalse(self.check())
 
     def test_check_healthy_then_two_failures_then_recovery(self):

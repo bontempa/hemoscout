@@ -106,7 +106,7 @@ priv fn pass_json(p: Pass) -> str {
     "{\"on\":${p.on},\"batch\":${p.batch},\"cap\":${p.cap},\"cooldown_days\":${p.cooldown_days}}"
 }
 
-priv fn app_json(dir: str, a: App, t: Task, paused: bool, active: bool) -> str needs { std.sys.Fs } fails { Problem } {
+priv fn app_json(dir: str, a: App, t: Task, paused: bool, active: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
     let status = AppStatus { app: a.name.clone(), kind: a.kind.clone(), live: a.live }
     let raw = web_file("$dir/status-${a.name}.json","")?
     if !raw.is_empty() {
@@ -116,7 +116,8 @@ priv fn app_json(dir: str, a: App, t: Task, paused: bool, active: bool) -> str n
     status.kind = a.kind.clone()
     status.live = a.live
     status.paused = paused
-    status.next = if paused { 0 } else { next_start(t) }
+    let next = if paused { 0 } else { next_eligible(t,now) }
+    status.next = if next == std.u64.MAX { 0 } else { next }
     if t.failed && !active && (status.checked < t.start.at || status.ok && status.checked == t.start.at) {
         status.ok = false
         status.error = "Run failed before it saved a result. Check the settings and state folder."
@@ -146,7 +147,7 @@ priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Rand
         if s.job is .Some(job) { active = job.app == name && job.what == t.start.what }
         if t.start.what == "run" {
             if !apps.is_empty() { apps.push(",") }
-            apps.push(app_json(dir,s.rules.apps[i],t,s.paused.contains(name),active)?)
+            apps.push(app_json(dir,s.rules.apps[i],t,s.paused.contains(name),active,now)?)
         } else {
             let data = if name == "queue" { store_read(dir, "queue")? } else { web_file("$dir/tidy-$name.json","{}")? }
             let c = std.json.Cursor.new(std.bytes.of_str(data))
@@ -194,7 +195,7 @@ priv fn summary_reply(s: Server, now: u64, metrics: bool) -> Reply needs { std.s
         if !raw.is_empty() { a = std.json.decode<AppStatus>(raw) ?? fail Problem { message: "invalid status" } }
         let up = a.ok && !(task.failed && !s.job.is_some() && a.checked <= task.start.at)
         if !s.paused.contains(name) {
-            let at = std.num.max(now,next_start(task))
+            let at = std.num.max(now,next_eligible(task,now))
             if !active || at < w.next_run { w.next_run = at }
             active = true
             if !up { w.status = "problem" }
@@ -226,6 +227,7 @@ priv fn summary_reply(s: Server, now: u64, metrics: bool) -> Reply needs { std.s
         gauge(mut groups[5],"last_cycle_timestamp_seconds",name,a.checked)
     }
     if !active && w.apps > 0 { w.status = "paused" }
+    if w.next_run == std.u64.MAX { w.next_run = 0 }
     for group in groups { text.push(group) }
     if metrics { return Reply { kind: "text/plain; version=0.0.4; charset=utf-8", body: text } }
     Reply { body: std.json.encode(w) }

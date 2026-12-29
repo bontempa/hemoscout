@@ -223,8 +223,9 @@ function appBody(inputs){
     if(!input.name||input.type==='radio'||input.closest('[hidden]'))continue;
     const value=input.value.trim();
     if(input.type==='checkbox')body[input.name]=input.checked;
-    else if(input.name.endsWith('_tags')){const tags=value.split(/[\s,]+/).filter(Boolean);if(tags.length)body[input.name]=tags}
-    else if(value)body[input.name]=input.type==='number'?Number(value):value;
+    else if(input.name.endsWith('_tags'))body[input.name]=value.split(/[\s,]+/).filter(Boolean);
+    else if(input.type==='number')body[input.name]=Number(value||input.placeholder);
+    else if(value||['hours','library_root','arr_root'].includes(input.name))body[input.name]=value;
   }
   return body;
 }
@@ -247,12 +248,13 @@ function appEditor(a={}){
   function update(){
     const kind=type.value;
     url.placeholder='http://'+kind+':'+({radarr:7878,sonarr:8989,lidarr:8686,readarr:8787,whisparr:6969,whisparr3:6969})[kind];
-    key.required=!a.has_key||url.value.trim()!==a.url;
-    key.placeholder=key.required?(a.has_key?'Re-enter key for new address':'Paste API key…'):'Keep saved key';
+    const why=url.value.trim().replace(/\/$/,'')!==a.url?'address':kind!==a.type?'type':(a.verify_tls??true)&&!tls.checked?'TLS protection':'';
+    key.required=!a.has_key||!!why;
+    key.placeholder=!a.has_key?'Paste API key…':why?'Re-enter key after changing '+why:'Keep saved key';
     text(hint,live.checked?'Live runs can start downloads. Search limits still apply.':'See matches in Activity without sending searches.');
     for(const el of all('[data-for]'))el.hidden=el.dataset.for==='group'?['radarr','whisparr3'].includes(kind):!['radarr','sonarr'].includes(kind);
   }
-  url.oninput=type.onchange=preview.onchange=live.onchange=update;update();
+  url.oninput=type.onchange=tls.onchange=preview.onchange=live.onchange=update;update();
   button(commands,'Test connection',()=>{
     if(!url.reportValidity()||!key.reportValidity())return;
     const body={type:type.value,url:url.value.trim(),verify_tls:tls.checked};
@@ -262,7 +264,8 @@ function appEditor(a={}){
   button(commands,'Save app',null,'hc-primary');
   if(a.name)remove('apps/'+a.name,'Delete '+a.name+'?','This stops its scheduled searches and removes it from hemoscout.');
   editor.onsubmit=e=>{
-    e.preventDefault();const body=appBody(editor.elements);body.live=live.checked;
+    e.preventDefault();if(!url.reportValidity()||!key.reportValidity())return;
+    const body=appBody(editor.elements);body.live=live.checked;
     if(!a.name&&settings.apps.some(x=>x.name===body.name)){feedback('That name is in use. Choose another.',true);name.focus();return}
     send('apps',body);
   };

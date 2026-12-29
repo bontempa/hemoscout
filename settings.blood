@@ -108,20 +108,33 @@ priv fn setting_value(k: str, v: std.json.Value) -> str fails { Problem } {
     fail bad
 }
 
-priv fn app_form(v: std.json.Value, name: str, path: str) -> App fails { Problem } {
+priv fn app_form(v: std.json.Value, name: str, path: str, previous: Option<App>) -> App fails { Problem } {
     if !valid_app_name(name) || name.starts_with("-") { fail invalid("Use 1 to 32 lowercase letters, digits and dashes. Do not start with a dash.") }
-    let a = App { name: name.clone(), kind: "", key_file: path.clone() }
+    let kind = field(v,"type")
+    if !url_ok(field(v,"url"),false) || kind.is_empty() { fail invalid("Set the app type and an http:// or https:// address.") }
+    let a = if previous is .Some(old) { old.clone() } else { App { name: name.clone(), kind: "", key_file: path.clone() } }
+    if kind != a.kind {
+        // A type change can hide controls that are invalid for the new type.
+        // Reset those inherited values only; explicit values still go through validation.
+        if kind == "radarr" || kind == "whisparr3" { a.missing.group = false; a.cutoff.group = false }
+        if kind != "radarr" && kind != "sonarr" {
+            a.upgrade.on = false
+            a.adaptive = false
+            a.library_root = ""
+            a.arr_root = ""
+        }
+    }
     if v is .Object { keys, values } {
         for i in 0..keys.len() {
             let k = keys.get(i).clone()
             if k == "key" || k == "name" || k == "managed" || k == "has_key" { continue }
             if !valid_key_name(k) || k == "key_file" { fail invalid("Unknown app setting.") }
             let val = setting_value(k,values.get(i))?
-            if val.is_empty() && (k == "arr_root" || k == "library_root") { continue }
+            if val.is_empty() && k == "arr_root" { a.arr_root = ""; continue }
+            if val.is_empty() && k == "library_root" { a.library_root = ""; continue }
             app_setting(mut a,k,val,0) catch { Usage { message } => fail invalid(message) }
         }
     }
-    if !url_ok(field(v,"url"),false) || a.kind.is_empty() { fail invalid("Set the app type and an http:// or https:// address.") }
     a
 }
 
@@ -224,7 +237,7 @@ priv fn probe_start(mut s: Server, mut pool: Helpers, v: std.json.Value, notify:
         if !words(NOTIFY_KINDS).contains(p.kind) || !url_ok(p.url,true) { fail invalid("Enter a notification service and address.") }
     } else {
         let name = field(v,"name")
-        let a = app_form(v,if name.is_empty() { "test" } else { name.clone() },"")?
+        let a = app_form(v,if name.is_empty() { "test" } else { name.clone() },"",.None)?
         if name.is_empty() && field(v,"key").is_empty() { fail invalid("Enter the key or a saved app name.") }
         p.key = reuse_key(s.bundle,a,field(v,"key"))?
         p.kind = a.kind.clone()
@@ -296,7 +309,7 @@ priv fn edit_settings(mut s: Server, mut pool: Helpers, path: str, v: std.json.V
             let _ = b.keys.try_remove(i)
             let _ = b.page.apps.try_remove(i)
         } else {
-            let a = app_form(v,name,key_path)?
+            let a = app_form(v,name,key_path,b.page.apps.get_cloned(i))?
             secret = reuse_key(b,a,field(v,"key"))?
             if i == b.keys.len() { b.keys.push(secret.clone()); b.page.apps.push(a) }
             else { b.keys[i] = secret.clone(); b.page.apps[i] = a }

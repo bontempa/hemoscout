@@ -13,8 +13,12 @@ const views={overview:'#cards article',activity:'#events .entry',waiting:'#wait 
       const ax=await page.context().newCDPSession(page);await ax.send('Accessibility.enable');
       page.on('pageerror',e=>errors.push(String(e)));
       page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});
-      let deletes=0;
-      page.on('request',r=>{if(r.method()==='POST'&&r.url()===base+'api/settings/apps/sample/delete')deletes++});
+      let deletes=0, edits=0;
+      page.on('request',r=>{
+        if(r.method()!=='POST')return;
+        if(r.url()===base+'api/settings/apps/sample/delete')deletes++;
+        if([base+'api/settings/apps',base+'api/settings/test'].includes(r.url()))edits++;
+      });
       const el=s=>page.locator(s), click=s=>el(s).click(), visible=s=>el(s).first().waitFor();
       const fit=async()=>assert.deepEqual(await page.evaluate(()=>[document.documentElement,...document.querySelectorAll('dialog[open],.hc-top>.hc-wrap,.hc-nav')].filter(n=>n.scrollWidth>n.clientWidth).map(n=>[n.className,n.scrollWidth,n.clientWidth])),[],theme+width+page.url());
       await page.goto(base);await visible('#cards article');
@@ -35,7 +39,17 @@ const views={overview:'#cards article',activity:'#events .entry',waiting:'#wait 
       }
       const edit=name=>page.getByRole('button',{name:'Edit '+name,exact:true}).click();
       const ask='dialog[open]:not(.editor)';
-      await edit('cinema');await fit();await el('#fields [name=url]').fill('http://example.invalid');
+      await edit('cinema');await fit();
+      const key=el('#fields [name=key]'),type=el('#fields [name=type]'),tls=el('#fields [name=verify_tls]');
+      await type.selectOption('sonarr');assert.match(await key.getAttribute('placeholder'),/type/);
+      await page.getByRole('button',{name:'Test connection'}).click();
+      await click('#commands .hc-primary');assert.equal(edits,0);
+      await type.selectOption('radarr');assert.equal(await key.getAttribute('placeholder'),'Keep saved key');
+      await tls.uncheck();assert.match(await key.getAttribute('placeholder'),/TLS/);
+      await page.getByRole('button',{name:'Test connection'}).click();
+      await click('#commands .hc-primary');assert.equal(edits,0);
+      await tls.check();assert.equal(await key.getAttribute('placeholder'),'Keep saved key');
+      await el('#fields [name=url]').fill('http://example.invalid');
       await page.keyboard.press('Escape');await visible(ask);await fit();await page.keyboard.press('Escape');
       await el(ask).waitFor({state:'detached'});assert.equal(await el('#fields [name=url]').inputValue(),'http://example.invalid');
       await click('#cancel');await click(ask+' .hc-primary');await el('.editor').waitFor({state:'hidden'});

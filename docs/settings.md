@@ -29,7 +29,7 @@ hours = 22:00-06:00
 | `verify_tls` | yes | Check the HTTPS certificate. Disabling this puts the key at risk. |
 | `live` | no | Send search commands instead of recording previews |
 | `every_minutes` | 30 | Minutes between scheduled starts, 1 to 525600 |
-| `hours` | always | Local windows separated by spaces or commas. Start included, end excluded. Midnight crossings work. |
+| `hours` | always | Local windows separated by spaces or commas. Start included, end excluded. Midnight crossings work. If an interval ends outside a window, the run waits for the next opening. |
 | `queue_limit` | 0 | Skip at this queue size, up to 10000. Zero disables the check. |
 | `order` | random | `random` or `oldest` |
 | `only_tags` | none | Require at least one listed tag. Separate labels with spaces or commas. |
@@ -89,7 +89,7 @@ Omit a section to disable the job. Each section takes `apps` (names separated by
 ### `[tidy queue]`
 
 - `remove`, `remove.radarr`, `remove.sonarr`: delete completed downloads matching case-sensitive message fragments separated by `|`.
-- `remove_if_file`, `blocklist`: Radarr rules. The first requires a library file. The second deletes, blocklists and requests a replacement.
+- `remove_if_file`, `blocklist`: Radarr rules. The first requires a library file. The second deletes, blocklists and requests a replacement. If the replacement request is not confirmed, Needs you keeps a follow-up even after the download leaves the queue. Check Radarr before searching manually, then mark the review `handled` with `hemoscout review KEY handled`.
 - `import_by_id` (no), `id_message` (`matched to series by ID`): retry a Sonarr import with one file, one episode and no rejections.
 - `review_after_minutes` (60): wait before flagging unresolved items. `hook` runs a command without a shell. `hook_argument_file` adds one argument. Don’t use it for secrets: process arguments can be visible.
 

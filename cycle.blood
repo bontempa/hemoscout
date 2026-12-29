@@ -34,12 +34,19 @@ priv fn app_get(a: App, key: str, path: str) -> str needs { std.sys.Net, std.sys
     call_app(a, key, "GET", path, "", 30)?
 }
 
-priv fn load_queue(a: App, key: str, mut ids: Set<u64>, mut obs: Observations) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+priv fn queue_full(mut c: Cycle, a: App, total: u64) -> bool {
+    if a.queue_limit == 0 || total < a.queue_limit { return false }
+    c.skipped = "download queue $total/${a.queue_limit}"
+    true
+}
+
+priv fn load_queue(mut c: Cycle, a: App, key: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
     let page: u64 = 1
     while page <= 10000 {
         let text = app_get(a, key, "/queue?page=$page&pageSize=100")?
-        if a.outcomes { observed_queue(mut obs, text, a.kind == "sonarr") }
-        let total = queue_ids(text, a.kind, mut ids) ?? fail Problem { message: "invalid queue" }
+        if queue_full(mut c, a, queue_count(text) ?? 0) { return }
+        if a.outcomes { observed_queue(mut c.obs, text, a.kind == "sonarr") }
+        let total = queue_ids(text, a.kind, mut c.queued) ?? fail Problem { message: "invalid queue" }
         if page * 100 >= total { return }
         page += 1
     }
@@ -184,9 +191,10 @@ priv fn consider(mut c: Cycle, a: App, key: str, mut budget: Budget, items: Vec<
         }
         if !c.queue_loaded {
             c.queue_loaded = true
-            if (try load_queue(a, key, mut c.queued, mut c.obs)) is .Err(_) {
+            if (try load_queue(mut c, a, key)) is .Err(_) {
                 cycle_event(c, "cycle", "info", Candidate { id: 0 }, "download queue unreadable")?
             }
+            if !c.skipped.is_empty() { return }
         }
         if c.queued.contains(item.id) || c.queued.contains(row.id) { record_skip(mut c, item, budget.kind, Decision { reason: "in queue" }); continue }
         if c.obs.hold.contains("${budget.kind}:${item.id}") {
@@ -348,6 +356,7 @@ priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng:
         while items.len() > 500 - seen { let _ = items.pop() ?? break }
         seen += items.len()
         consider(mut c, a, key, mut budget, items)?
+        if !c.skipped.is_empty() { return }
         if exhausted(budget) { break }
     }
     coverage(mut c, a, budget, first.total, 0)
@@ -391,6 +400,7 @@ priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) need
         check_movies(mut c, a, key, movies)?
         if a.random { rng.shuffle(mut movies) }
         consider(mut c, a, key, mut budget, movies)?
+        if !c.skipped.is_empty() { return }
         coverage(mut c, a, budget, movies.len(), 0)
         return
     }
@@ -409,6 +419,7 @@ priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) need
         let episodes = fetch_items(a, key, path, "episodes", show)?.items
         if a.random { rng.shuffle(mut episodes) }
         consider(mut c, a, key, mut budget, episodes)?
+        if !c.skipped.is_empty() { return }
         if exhausted(budget) { break }
     }
     coverage(mut c, a, budget, shows.len(), scanned)
@@ -418,8 +429,8 @@ priv fn upgrade_pass(mut c: Cycle, a: App, key: str, mut rng: std.rand.Rng) need
     }
 }
 
-priv fn queue_size(a: App, key: str) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
-    let bytes = std.bytes.of_str(app_get(a, key, "/queue?page=1&pageSize=1")?)
+priv fn queue_count(text: str) -> u64 fails { Problem } {
+    let bytes = std.bytes.of_str(text)
     let root = std.json.Cursor.new(bytes)
     let count = root.field("totalRecords") ?? fail Problem { message: "queue unreadable" }
     count.as_u64() ?? fail Problem { message: "queue unreadable" }
@@ -433,9 +444,7 @@ priv fn pass_tags(mut c: Cycle, tags: str, a: App, pass: Pass) needs { std.sys.R
 
 priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rng) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if scheduled && !a.hours.is_empty() {
-        let wall = std.sys.Clock.wall()
-        let secs = wall.ns / 1000000000 + std.sys.Clock.zone_offset(wall)?
-        if !within_hours(a.hours, (secs.to_u64() / 60) % 1440) { c.skipped = "outside search hours"; return }
+        if !within_hours(a.hours, local_minute(now_seconds())?) { c.skipped = "outside search hours"; return }
     }
     let key = read_key(a.key_file)?
     let status = app_get(a, key, "/system/status")?
@@ -447,8 +456,8 @@ priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rn
     c.status.version = system.str_or("version", "") ?? fail Problem { message: "invalid system status" }
     if c.status.version.contains(key) { c.status.version = ""; fail Problem { message: "invalid system status" } }
     if a.queue_limit > 0 {
-        let n = queue_size(a, key) ?? 0
-        if n >= a.queue_limit { c.skipped = "download queue $n/${a.queue_limit}"; return }
+        let n = queue_count(app_get(a, key, "/queue?page=1&pageSize=1") ?? "") ?? 0
+        if queue_full(mut c, a, n) { return }
     }
     let tags = "[]"
     if !a.only_tags.is_empty() || !a.skip_tags.is_empty() || (a.missing.on && !a.missing.skip_tags.is_empty()) || (a.cutoff.on && !a.cutoff.skip_tags.is_empty()) || (a.upgrade.on && !a.upgrade.skip_tags.is_empty()) {
@@ -458,10 +467,12 @@ priv fn search_cycle(mut c: Cycle, a: App, scheduled: bool, mut rng: std.rand.Rn
     if a.missing.on {
         pass_tags(mut c, tags, a, a.missing)?
         wanted_pass(mut c, a, key, a.missing, "missing", mut rng)?
+        if !c.skipped.is_empty() { return }
     }
     if a.cutoff.on {
         pass_tags(mut c, tags, a, a.cutoff)?
         wanted_pass(mut c, a, key, a.cutoff, "cutoff", mut rng)?
+        if !c.skipped.is_empty() { return }
     }
     if a.upgrade.on {
         pass_tags(mut c, tags, a, a.upgrade)?

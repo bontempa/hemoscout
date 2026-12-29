@@ -16,14 +16,21 @@ priv fn check_unfinished(r: Rules, dir: str, now: u64, apps: Vec<CheckedApp>) ->
     let out: Vec<str> = []
     let starts = std.json.decode<Vec<Start>>(tidy_text("$dir/schedule.json", "[]")?) ?? fail Problem { message: "damaged schedule.json" }
     for s in starts {
-        if now < s.at || now - s.at < 600 { continue }
+        if s.at == 0 || now < s.at || now - s.at < 600 { continue }
         let saved: Option<u64> = .None
-        if s.what == "tidy" { saved = .Some(tidy_state(dir, s.app)?.checked) }
-        for a in apps { if s.what == "run" && a.name == s.app { saved = .Some(a.checked) } }
+        let live = false
+        if s.what == "tidy" {
+            saved = .Some(tidy_state(dir, s.app)?.checked)
+            live = tidy_setting(r, s.app, "live", "no") == "yes"
+        }
+        for a in r.apps {
+            if s.what != "run" || a.name != s.app { continue }
+            saved = .Some(0)  // a configured job with no status has never saved a result
+            live = a.live
+            for snapshot in apps { if snapshot.name == a.name { saved = .Some(snapshot.checked) } }
+        }
         if saved is .Some(at) {
             if at < s.at { out.push("${s.app}: the scheduled job did not finish") }
-            let live = s.what == "tidy" && tidy_setting(r, s.app, "live", "no") == "yes"
-            for a in r.apps { if s.what == "run" && a.name == s.app { live = a.live } }
             if live { notify_problem(r, dir, "Scheduled ${s.what} ${s.app}", at < s.at, false) }
         }
     }

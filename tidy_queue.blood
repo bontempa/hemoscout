@@ -157,7 +157,7 @@ priv fn queue_wait(a: App, key: str, body: str) needs { std.sys.Net, std.sys.Pol
     fail Problem { message: "import still running" }
 }
 
-priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item: ReviewItem, decision: str) -> bool needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item: ReviewItem, decision: str, mut reviews: Vec<ReviewItem>) -> bool needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     if decision == "review" { return false }
     if decision == "verify file" && !queue_has_file(a, key, row)? { return false }
     if decision == "preview" {
@@ -175,16 +175,30 @@ priv fn queue_apply(mut t: TidyRun, a: App, key: str, row: std.json.Value, item:
         return t.state.live
     }
     if t.state.live {
-        let block = if decision == "blocklist" { "&blocklist=true" } else { "" }
-        let _ = call_app(a, key, "DELETE", "/queue/${item.qid}?removeFromClient=true&deleteFiles=true$block", "", 60)?
+        let path = "/queue/${item.qid}?removeFromClient=true&deleteFiles=true"
         if decision == "blocklist" {
             let mid = tidy_num(row, "movieId")
             if mid == 0 { mid = tidy_num(tidy_field(row, "movie"), "id") }
+            let follow = item.clone()
+            follow.key = replacement_key(item)
+            follow.messages = [if mid == 0 { "Movie ID missing. Check the removal in Radarr, then identify the movie and search if needed." }
+                else { "Check the removal and replacement search for movie $mid in Radarr. Search manually only if no search was accepted." }]
+            // Reserve review before deleting the only queue evidence. An interrupted or
+            // ambiguous command is for the operator to verify, not for tidy to resend.
+            let index = reviews.len()
+            reviews.push(follow)
+            review_save(t.dir, reviews)?
+            let _ = call_app(a, key, "DELETE", "$path&blocklist=true", "", 60)?
             if mid != 0 {
                 let body = "{\"name\":\"MoviesSearch\",\"movieIds\":[$mid]}"
-                let _ = call_app(a, key, "POST", "/command", body, 60)?
+                if (try call_app(a, key, "POST", "/command", body, 60)) is .Err(e) {
+                    tidy_warning(mut t, a.name, "queue ${item.qid}: replacement search not confirmed: ${e.message}", "error")?
+                } else {
+                    let _ = reviews.try_remove(index)
+                    review_save(t.dir, reviews)?
+                }
             } else { tidy_warning(mut t, a.name, "cannot search after blocklist: no movie ID", "error")? }
-        }
+        } else { let _ = call_app(a, key, "DELETE", path, "", 60)? }
     }
     tidy_action(mut t, a.name, item.qid, item.title, if decision == "verify file" { "remove duplicate" } else { decision.clone() })?
     true
@@ -199,19 +213,28 @@ priv fn queue_item(a: App, row: std.json.Value, messages: Vec<str>, now: u64) ->
     ReviewItem { key: "${a.name}:$dl", app: a.name.clone(), qid: id, downloadId: dl, title: tidy_str(row, "title"), messages: first, first_seen: now }
 }
 
+// Ordinary review keys start with a valid app name, never with a colon.
+priv fn replacement_key(item: ReviewItem) -> str { ":replacement:${item.key}:${item.qid}" }
+
 priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<ReviewItem>, mut active: Vec<str>) needs { std.sys.Random, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem, std.sys.IoError } {
     let key = read_key(a.key_file)?
     let records = queue_fetch(a, key)?
     let present: Vec<str> = []
+    let followups: Vec<str> = []
     let deleted: Vec<u64> = []
     for row in records {
         if tidy_str(row, "status") != "completed" { continue }
         let messages = queue_messages(row)
         let item = queue_item(a, row, messages, t.state.checked)
         present.push(item.key.clone())
+        let followup = replacement_key(item)
+        followups.push(followup.clone())
         let decision = queue_decision(a.kind, policy, row, messages)
         if decision.is_empty() || deleted.contains(item.qid) { continue }
-        let done = queue_apply(mut t, a, key, row, item, decision) catch {
+        let reserved = false
+        for review in reviews { if review.key == followup { reserved = true; break } }
+        if reserved { continue }
+        let done = queue_apply(mut t, a, key, row, item, decision, mut reviews) catch {
             Problem { message, .. } => { tidy_warning(mut t, a.name, "queue ${item.qid}: $message", "error")?; false }
             _ => ?
         }
@@ -223,10 +246,12 @@ priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<
     if !deleted.is_empty() {
         let after = queue_fetch(a, key)?
         present = []
+        followups = []
         for row in after {
             if tidy_str(row, "status") != "completed" { continue }
             let item = queue_item(a, row, queue_messages(row), t.state.checked)
             present.push(item.key.clone())
+            followups.push(replacement_key(item))
             if deleted.contains(item.qid) {
                 tidy_warning(mut t, a.name, "queue ${item.qid} still present after removal", "error")?
                 review_observe(mut reviews, item)
@@ -234,7 +259,11 @@ priv fn queue_app(mut t: TidyRun, a: App, policy: QueuePolicy, mut reviews: Vec<
         }
     }
     let keep: Vec<ReviewItem> = []
-    for row in reviews { if row.app != a.name || present.contains(row.key.clone()) { keep.push(row.clone()) } }
+    for row in reviews {
+        let retained = if row.key.starts_with(":replacement:") { row.status != "handled" || followups.contains(row.key.clone()) }
+            else { present.contains(row.key.clone()) }
+        if row.app != a.name || retained { keep.push(row.clone()) }
+    }
     reviews = move keep
 }
 
@@ -247,6 +276,7 @@ priv fn tidy_queue(mut t: TidyRun, r: Rules, apps: Vec<App>) needs { std.sys.Ran
             _ => ?
         }
     }
+    for row in reviews { if row.key.starts_with(":replacement:") && row.status == "pending" { active.push(row.key.clone()) } }
     review_save(t.dir, reviews)?
     review_trigger(mut t, r, mut reviews, active)?
 }
