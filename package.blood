@@ -1,11 +1,11 @@
 Package {
     name: "hemoscout"
     version: "1.0.0"
-    toolchain: "0.0.25"
+    toolchain: "0.0.28"
     entry: "hemoscout.main"
     ffi: Ffi {
         symbols: ["hemoscout_lan", "hemoscout_local", "hemoscout_peer", "hemoscout_file", "hemoscout_save", "hemoscout_net", "hemoscout_tailnet_listen", "hemoscout_tailnet_peer"]
         linux: Link { c_sources: ["native/lan.c", "native/private.c", "native/tailnet.c"] }
     }
-    deps: [Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Stdio] }, Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "427981f4d5a53da52eaa1f70b75170bd23c2de46", path: "pkg/fuzzy" } }]
+    deps: [Dep { name: "bsqlite", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/bsqlite" }, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "fuzzy", source: .Git { url: "https://github.com/anomalyco/blood", rev: "c3b7430d145ebedb7248e0b92a86780d14c8c211", path: "pkg/fuzzy" } }]
 }

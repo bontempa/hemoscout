@@ -15,7 +15,7 @@ python3 tests/fake_engine.py ./hemoscout
 for test in tests/*.mjs; do node "$test"; done
 ```
 
-The script downloads [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), checks the archive digest and fetches locked dependencies. The Linux tests use a dynamically linked executable for the network fixture. For the container, rebuild **on the target architecture** in that same shell:
+The script downloads [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), checks the archive digest and fetches locked dependencies. The Linux tests use a dynamically linked executable for the network fixture. For the container, rebuild **on the target architecture** in that same shell:
 
 ```bash
 export BLOOD_MUSL_SYSROOT=/
