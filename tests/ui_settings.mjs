@@ -27,7 +27,7 @@ const questions=[],toasts=[],posts=[];let accept=true,session={setup:true,signed
 let refreshed=0,status=200;
 const ctx={$,all:s=>s==='[data-for]'?editor.tree.filter(n=>n.dataset.for):[],document:{createElement:t=>new Node(t)},
   Option:class{constructor(label,value){this.value=value}},window:{},location:{pathname:'/nested/scout/'},AbortSignal,
-  Hemo:{status(){},toast:msg=>toasts.push(msg),confirm:async options=>{questions.push(options);return accept}},setTimeout:cb=>cb(),clearPages(){},refresh(){refreshed++},online:false,serial:0,lastData:null,
+  Hemo:{status(){},toast:msg=>toasts.push(msg),confirm:async options=>{questions.push(options);return accept}},setTimeout:cb=>cb(),clearPages(){},clearQueue(){},refresh(){refreshed++},online:false,serial:0,lastData:null,
   fetch:async(path,options)=>{
     assert.ok(!path.startsWith('/'));assert.equal(options.redirect,'error');
     if(options.body){assert.equal(options.headers['X-Hemoscout'],'1');posts.push([path,JSON.parse(options.body)])}

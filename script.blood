@@ -25,7 +25,6 @@ const views=Hemo.nav($('#views'),[
   {id:'overview',title:'Overview'},{id:'activity',title:'Activity'},{id:'waiting',title:'Waiting'},
   {id:'review',title:'Needs you'},{id:'settings',title:'Settings'}
 ]);
-views.show('review',false);
 $('#skip').onclick=e=>{e.preventDefault();$('main').focus()};
 let online=false,tab='overview',run=false,serial=0,paging=0,lastPage=null,lastData=null;
 let session={},settings=null;
@@ -35,6 +34,7 @@ function display(signed){
   for(const node of [$('#dashboard'),$('nav'),$('#out')])node.hidden=!signed;
   if(!signed){
     serial++;dialog.close();clearEditor();settings=lastData=null;clearPages();
+    clearQueue();
     text($('#notice'),'');auth.reset();
   }
 }
@@ -425,8 +425,8 @@ function insights(f,a){
   if(!r.samples.length)add(box,'p',r.probing?'No confirmed streams yet.':'Probe off · configure library_root to verify streams.');
   for(const sample of r.samples)add(box,'p',sample.tracks.join(' · ')+' — 5.1 / 7.1: '+sample.surround);
 }
-function summary(d,review){
-  const empty=!d.apps.length&&settings?.editable;
+function summary(d,decisions){
+  const empty=!d.apps.length&&settings?.editable&&!decisions;
   $('#welcome').hidden=!empty;$('.lead').hidden=!!empty;
   $('.bottom').hidden=!d.apps.length&&!d.tidy.length;$('#graph').hidden=!d.apps.length;
   $('#which').hidden=!d.apps.length;
@@ -435,9 +435,11 @@ function summary(d,review){
   const active=d.apps.filter(a=>!a.paused),live=active.filter(a=>a.live).length;
   const pending=active.some(a=>!a.checked);
   const overdue=active.some(a=>a.next&&a.next+60<d.now);
-  const headline=d.warning|| (errors?'Check the last run':d.running?'Running '+d.running.app+'…':review.length?'Some downloads need a decision':!d.apps.length?'No search apps configured':!active.length?'All apps are paused':pending?'Waiting for the first run':overdue?'A scheduled run is overdue':!live?'Preview only. No searches will be sent.':'Searches are on schedule');
+  const headline=d.warning|| (errors?'Check the last run':d.running?'Running '+d.running.app+'…':decisions?'Queue issues need attention':!d.apps.length?'No search apps configured':!active.length?'All apps are paused':pending?'Waiting for the first run':overdue?'A scheduled run is overdue':!live?'Preview only. No searches will be sent.':'Searches are on schedule');
   text($('#verdict'),headline);
-  text($('#detail'),[live+' live',(active.length-live)+' in preview',(d.apps.length-active.length)+' paused',review.length?num(review.length)+' to review':''].filter(Boolean).join('  ·  '));
+  text($('#detail'),[live+' live',(active.length-live)+' in preview',(d.apps.length-active.length)+' paused'].join('  ·  '));
+  const queueLink=$('#queue-link');queueLink.hidden=!decisions;
+  text(queueLink,decisions===1?'1 download needs a decision':num(decisions)+' downloads need a decision');
   text($('#asof'),'Updated '+clock.format(d.now*1000));
   d.apps.forEach((a,i)=>card(a,i,d));while($('#cards').childElementCount>d.apps.length)$('#cards').lastChild.remove();
   const names=d.apps.map(a=>a.app);options($('#app'),names,true);options($('#which'),names,false);
@@ -478,22 +480,99 @@ function summary(d,review){
 }
 function entries(node,rows,mode,empty){
   stable(node,[rows,empty],f=>{
-    if(!rows.length){add(f,'div',mode==='wait'?'No waiting items in the last run.':mode==='items'?'Nothing needs a decision.':empty,'hc-empty');return}
+    if(!rows.length){add(f,'div',mode==='wait'?'No waiting items in the last run.':empty,'hc-empty');return}
     for(const x of rows){
       const line=add(f,'div',null,'entry');
       if(mode==='events'){
         add(line,'span',when(x.at));const app=add(line,'div');add(app,'b',x.app||'Housekeeping');add(app,'span',x.kind+' · '+x.trigger);
         const info=add(line,'div');add(info,'b',x.action,x.action==='error'||x.action==='searched'?x.action:'');add(info,'span',x.label);add(line,'span',x.reason);
-      }else if(mode==='wait'){
-        add(line,'span',x.kind);add(line,'span',x.until?'Until '+when(x.until):'No fixed time');add(line,'b',x.label||'#'+x.item);add(line,'span',x.reason);
       }else{
-        add(line,'span',when(x.first_seen));const app=add(line,'div');add(app,'b',x.app);add(app,'span',x.status);
-        const title=add(line,'div');add(title,'b',x.title||x.label);add(title,'span',x.key);
-        add(line,'span',[...(x.messages||[]),x.reason,x.note].filter(Boolean).join(' · '));
+        add(line,'span',x.kind);add(line,'span',x.until?'Until '+when(x.until):'No fixed time');add(line,'b',x.label||'#'+x.item);add(line,'span',x.reason);
       }
     }
   });
 }
+const queueApp=$('#queue-app'),queueStatus=$('#queue-status'),queueReason=$('#queue-reason');
+const queueFilters=[queueApp,queueStatus,queueReason],queueClear=$('#queue-clear');
+const reviewStatus={pending:['Needs review','hc-warn'],human:['With operator','hc-info'],handled:['Marked handled','hc-ok']};
+let queueRows=[];
+const reviewOpen=x=>x.status!=='handled';
+function reviewReasons(row){
+  const messages=[...new Set((row.messages||[]).map(m=>m.trim()).filter(Boolean))];
+  return messages.length?messages.map(m=>['message:'+m,m]):[['none','No reason reported']];
+}
+function queueOptions(select,choices){
+  const value=select.value;
+  if(value&&!choices.some(([key])=>key===value))choices.push([value,select.selectedOptions[0].textContent]);
+  const sorted=choices.sort((a,b)=>a[1].localeCompare(b[1]));
+  stable(select,sorted,f=>{
+    f.append(new Option(select===queueApp?'All apps':'All reasons',''));
+    for(const [key,label] of sorted)f.append(new Option(label,key));
+  });
+  select.value=value;
+}
+function resetQueueFilters(){
+  for(const filter of queueFilters)filter.value='';
+  renderQueue();
+}
+function clearQueue(){queueRows=[];resetQueueFilters()}
+function queueIssue(f,x,reasons,open){
+  const details=add(f,'details',null,'hc-card queue-issue');details.dataset.key=x.key;details.open=open;
+  const header=add(details,'summary',null,'queue-summary');
+  add(header,'span',x.title||(x.qid?'Queue item #'+x.qid:'Untitled download'),'queue-title');
+  const [label,tone]=x.status?(Object.hasOwn(reviewStatus,x.status)?reviewStatus[x.status]:['Unknown status','']):reviewStatus.pending;
+  add(header,'span',label,'hc-badge '+tone);
+  add(header,'span',x.app,'queue-app');
+  add(header,'span',reasons[0][0]==='none'?'No reason reported':num(reasons.length)+(reasons.length===1?' reason':' reasons'),'queue-number');
+  const body=add(details,'div',null,'queue-body');
+  add(body,'h2','Reported reasons');
+  const list=add(body,'ul',null,'queue-reasons');
+  for(const [key,reason] of reasons){
+    const entry=add(list,'li');add(entry,'span',reason);
+    const filter=button(entry,'Filter by reason',()=>{
+      queueReason.value=key;renderQueue();queueReason.focus();
+    });
+    filter.setAttribute('aria-label','Filter by reason: '+reason);
+  }
+  const followup=x.key?.startsWith(':replacement:');
+  add(body,'p',!reviewOpen(x)?'Marked handled. This record may remain visible while the download is still queued.':followup?
+    'Check the removal and replacement search in '+x.app+' before starting another search.':
+    'Open the queue in '+x.app+' and find this release. Check the reported reasons before retrying or importing it.','hc-note hc-info');
+  if(x.note)add(body,'p','Operator note: '+x.note);
+  const meta=add(body,'div',null,'queue-meta');
+  if(x.first_seen)add(meta,'span','First seen '+when(x.first_seen));
+  if(x.qid)add(meta,'span','Queue #'+num(x.qid));
+  if(x.key)add(meta,'span',x.key);
+}
+function renderQueue(){
+  const entries=queueRows.map(row=>[row,reviewReasons(row)]);
+  queueOptions(queueApp,[...new Set(queueRows.map(x=>x.app).filter(Boolean))].map(a=>[a,a]));
+  queueOptions(queueReason,[...new Map(entries.flatMap(([,reasons])=>reasons))]);
+  const app=queueApp.value,status=queueStatus.value,reason=queueReason.value;
+  queueClear.disabled=!(app||status||reason);
+  const shown=entries.filter(([row,why])=>(!app||app===row.app)&&
+    (!status||(status==='open'?reviewOpen(row):status===(row.status||'pending')))&&(!reason||why.some(([key])=>key===reason)));
+  const node=$('#items'),active=document.activeElement.closest('details.queue-issue');
+  const opened=new Set([...node.querySelectorAll('details[open]')].map(el=>el.dataset.key));
+  stable(node,[shown,queueRows.length],f=>{
+    if(!shown.length)add(f,'div',queueRows.length?'No matching queue issues. Change or clear your filters.':'No queue issues have been saved.','hc-card hc-empty');
+    for(const [row,reasons] of shown)queueIssue(f,row,reasons,opened.has(row.key));
+  });
+  if(active&&!active.isConnected){
+    const next=[...node.children].find(el=>el.dataset.key===active.dataset.key)?.querySelector('summary');
+    (next||queueApp).focus();
+  }
+  const count=num(shown.length)+(shown.length!==queueRows.length?' of '+num(queueRows.length):'')+
+    (queueRows.length===1&&shown.length===1?' issue':' issues');
+  if($('#count').textContent!==count)text($('#count'),count);
+}
+for(const filter of queueFilters)filter.onchange=renderQueue;
+queueClear.onclick=()=>{resetQueueFilters();queueApp.focus()};
+$('#queue-link').onclick=e=>{
+  if(e.ctrlKey||e.metaKey||e.shiftKey||e.altKey)return;
+  for(const filter of queueFilters)filter.value='';
+  queueStatus.value='open';renderQueue();
+};
 const activityFilters=['app','kind','action'].map(k=>$('#'+k)),titleInput=$('#title'),clearFilters=$('#clear-filters');
 let titleFilter='';
 function updateClear(){clearFilters.disabled=!(titleInput.value||titleFilter||activityFilters.some(el=>el.value))}
@@ -545,9 +624,10 @@ async function refresh(){
     const [d,review,config]=await Promise.all([api('api/overview'),api('api/review'),api('api/settings')]);
     if(id!==serial)return;
     settings=config;display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan||session.proxy;
-    views.show('review',!!review.length);views.count('review',review.length,'warn');text($('#count'),num(review.length));
-    navigate();summary(d,review);
-    if(tab==='review')entries($('#items'),review,'items');
+    queueRows=review;
+    const decisions=review.filter(reviewOpen).length;
+    views.count('review',decisions||null,'warn');
+    navigate();summary(d,decisions);renderQueue();
     if(tab==='waiting'){
       const name=$('#which').value,items=name?await api('api/waiting/'+name):[];
       if(id!==serial)return;entries($('#wait'),items,'wait');
@@ -576,7 +656,12 @@ clearFilters.onclick=()=>{
   for(const el of activityFilters)el.value='';
   titleInput.focus();applyActivityFilters();
 };
-window.onhashchange=()=>{if(online){navigate();window.scrollTo(0,0);refresh()}};
+window.onhashchange=()=>{if(online){
+  const fromQueueLink=document.activeElement===$('#queue-link');
+  navigate();window.scrollTo(0,0);
+  if(fromQueueLink&&tab==='review')$('#queue-heading').focus();
+  refresh();
+}};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&online)refresh()});
 async function poll(){if(!document.hidden&&online)await refresh();setTimeout(poll,lastData?.running?1500:10000)}
 discover();setTimeout(poll,10000);
