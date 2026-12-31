@@ -32,10 +32,10 @@ const handled={app:'cinema',key:'cinema:finished',downloadId:'finished',qid:8,ti
       await click('#views > a[href="#overview"]');
       await click('#theme');if(theme==='light')await click('#theme');
       let reviews=[pending,handled],queueWarning=true;
-      await page.route(base+'api/review',route=>route.fulfill({json:reviews}));
-      await page.route(base+'api/overview',async route=>{
+      await page.route(base+'api/overview?ui=1',async route=>{
         const response=await route.fetch();const json=await response.json();
         json.tidy=queueWarning?[{job:'queue',checked:100,ok:false,live:false,summary:'Queue unavailable for one source'}]:[];
+        json.review=reviews;
         await route.fulfill({response,json});
       });
       await page.reload();await visible('#queue-link');

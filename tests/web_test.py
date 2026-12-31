@@ -4,10 +4,11 @@ import http.client
 import json
 import select
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, closing, ExitStack
 from pathlib import Path
 from fake_arr import Case, HOST, event, movie, now, reserve, until
 from cycle_test import STATUS
@@ -360,6 +361,22 @@ class Web(Case):
             self.seed([review], "review.json")
             self.assertEqual(self.get("/api/review"), review)
 
+    def test_paired_overview_review_refuses_tampering(self):
+        review = dict(key="radarr:abc", app="radarr", title="Fictional", qid=1, downloadId="abc",
+                      messages=["Check"], first_seen=1, triggers=0, last_trigger=0, status="pending",
+                      note="", marked_at=0)
+        self.seed([[review]], "review.json")
+        with self.serving():
+            view = self.get("/api/overview?ui=1")
+            self.assertEqual(view["review"], [review])
+            self.assertNotIn("review", self.get("/api/overview"))
+            self.assertEqual(self.get("/api/review"), [review])
+            # Same request path once the store is tampered, never cross-request cached.
+            with closing(sqlite3.connect(self.state / "store/records.sqlite")) as db, db:
+                db.execute("UPDATE records SET payload='null' WHERE section='reviews'")
+            self.request("/api/overview?ui=1", 503)
+            self.request("/api/review", 503)
+
     def test_review_cli_updates_running_dashboard(self):
         review = dict(key='radarr:abc', app='radarr', title='Ferry', qid=1,
                       downloadId='abc', messages=[], first_seen=1)
@@ -476,6 +493,52 @@ class Web(Case):
         with self.serving(restart=True):
             time.sleep(3)
             self.assertFalse(self.r.calls or self.s.calls)
+
+    def test_idle_scheduler_resumes_paused_app_promptly(self):
+        self.r.data["wanted/missing"] = [movie(1)]
+        self.seed([["radarr"]], "paused.json")
+        with self.serving(wait=False):
+            time.sleep(0.4)
+            self.assertFalse(self.r.calls)
+            self.assertFalse((self.state / "status-radarr.json").exists())
+            start = time.monotonic()
+            self.request(APP + "resume", 204, "POST", body=b"{}")
+            until(lambda: self.r.writes, 5)
+            self.assertLess(time.monotonic() - start, 5)
+            self.commands([1])
+            until(lambda: (self.state / "status-radarr.json").exists() and self.get()["running"] is None, 5)
+
+    def test_idle_scheduler_recomputes_earlier_config_change(self):
+        self.setup_server(extra="web_settings = yes\n")
+        text = self.cfg.read_text()
+        self.cfg.write_text(text[text.index("[server]"):])
+        self.seed([["radarr"]], "paused.json")
+        with self.serving(restart=True, wait=False):
+            self.post_json(
+                "/api/settings/apps",
+                dict(name="radarr", type="radarr", url=self.url + "/radarr",
+                     key=self.credential, live=True, every_minutes=17),
+                auth=True,
+            )
+            time.sleep(0.3)
+            self.assertFalse(self.r.calls)
+        (self.state / "paused.json").write_text("[]")
+        self.seed([[dict(what="run", app="radarr", at=now() - 900)]], "schedule.json")
+        self.r.data["wanted/missing"] = [movie(2)]
+        self.r.calls.clear()
+        with self.serving(restart=True, wait=False):
+            time.sleep(0.4)
+            self.assertFalse(self.r.calls)
+            start = time.monotonic()
+            self.post_json(
+                "/api/settings/apps",
+                dict(name="radarr", type="radarr", url=self.url + "/radarr", every_minutes=1),
+                auth=True,
+            )
+            until(lambda: self.r.writes, 5)
+            self.assertLess(time.monotonic() - start, 5)
+            self.commands([2])
+            until(lambda: (self.state / "status-radarr.json").exists() and self.get()["running"] is None, 5)
 
     def test_scheduler_defers_overdue_run_to_next_search_window(self):
         self.setup_server()

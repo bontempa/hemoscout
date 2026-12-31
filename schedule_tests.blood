@@ -16,6 +16,44 @@ test "scheduler picks the oldest due start; pausing an app never pauses a job of
     }
 }
 
+test "idle wake waits for the next eligible task and ignores paused apps" {
+    provide { std.sys.Clock.Fixed } {
+        let tasks: Vec<Task> = [
+            Task { start: Start { what: "run", app: "queue", at: 100 }, live: true, interval: 60 },
+            Task { start: Start { what: "tidy", app: "queue", at: 120 }, live: false, interval: 60 },
+            Task { start: Start { what: "run", app: "films", at: 12 * 3600 }, live: true, interval: 86400, hours: "02:00-03:00" },
+            Task { start: Start { what: "run", app: "never", at: std.u64.MAX }, live: true, interval: 60 },
+        ]
+        let far = "02:00-03:00"
+        assert next_wake(tasks,[],100) == 160
+        assert next_wake(tasks,[],101) == 160
+        assert next_wake(tasks,["queue"],101) == 180
+        let windows: Vec<Task> = [
+            Task { start: Start { what: "run", app: "films", at: 12 * 3600 }, live: true, interval: 86400, hours: far },
+            Task { start: Start { what: "run", app: "never", at: std.u64.MAX }, live: true, interval: 60 },
+        ]
+        assert next_wake(windows,[],101) == 2 * 86400 + 2 * 3600
+        assert next_wake(windows,["films"],101) == std.u64.MAX
+    }
+}
+
+test "idle schedule deadline is bounded and due tasks are immediate" {
+    provide { std.sys.Clock.Fixed } {
+        let wall: u64 = 200
+        let now: u64 = 200 * 1000000000
+        let future: Vec<Task> = [Task { start: Start { what: "run", app: "films", at: 100 }, live: true, interval: 86400 }]
+        let due = schedule_due(future,[],wall,now)
+        assert due > now && due <= now + 60000000000
+        assert schedule_due(future,["films"],wall,now) == now + 60000000000
+        let overdue: Vec<Task> = [Task { start: Start { what: "run", app: "films", at: 100 }, live: true, interval: 60 }]
+        assert schedule_due(overdue,[],wall,now) == now
+        let soon: Vec<Task> = [Task { start: Start { what: "run", app: "films", at: 100 }, live: true, interval: 102 }]
+        assert schedule_due(soon,[],wall,now) == now + 2000000000
+        let far: Vec<Task> = [Task { start: Start { what: "run", app: "films", at: std.u64.MAX }, live: true, interval: 60 }]
+        assert schedule_due(far,[],wall,now) == now + 60000000000
+    }
+}
+
 test "daily run overdue at noon waits for the next window rather than consuming its interval" {
     provide { std.sys.Clock.Fixed } {
         let noon: u64 = 86400 + 12 * 3600

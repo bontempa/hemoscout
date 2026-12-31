@@ -31,7 +31,7 @@ Each POST contains at most ten item lines, followed by `and N more` if necessary
   "title": "Downloads need review",
   "lines": ["movies #15: Polar Kite"],
   "at": 1781000000,
-  "version": "1.0.0"
+  "version": "1.0.1"
 }
 ```
 

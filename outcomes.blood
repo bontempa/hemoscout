@@ -106,59 +106,109 @@ priv fn summarize(mut result: Results, rows: Vec<Attempt>) {
 
 /// Only a unique nearby search may own the grab. An import or a failure
 /// must match BOTH the target and download, even for a multi-episode pack.
+/// Row indices are bucketed once per phase so each event only inspects its
+/// target's rows instead of scanning all observations.
 priv fn match_history(mut rows: Vec<Attempt>, history: std.json.Value, tv: bool, now: u64) -> Map<u64, str> {
     let paths = Map.new<u64, str>()
     let field = if tv { "episodeId" } else { "movieId" }
     let taken = Set.new<str>()
     let latest = Map.new<u64, str>()
     for r in rows { if r.grab > 0 { taken.insert("${r.item}:${r.download}") } }
-    for phase in 0..2 {
-        let j = std.num.min(history.len(), 250)
-        while j > 0 {
-            j -= 1
-            let e = tidy_at(history, j)
-            let event = tidy_str(e, "eventType")
-            if phase == 1 && event == "grabbed" { continue }
-            let item = tidy_num(e, field)
-            let stamp = release_time(tidy_str(e, "date"))
-            let id = digest(tidy_str(e, "downloadId"))
-            if stamp == 0 || stamp > now || item == 0 { continue }
-            if phase == 0 && event == "downloadFolderImported" { latest.insert(item, id.clone()) }
-            if id.is_empty() || (phase == 0 && event != "grabbed") { continue }
-            let data = tidy_field(e, "data")
-            if phase == 0 {
-                let pair = "$item:$id"
-                if taken.contains(pair) { continue }
-                // UserInvokedSearch is also used for command API searches;
-                // it is not a manual selection from interactive results.
-                let reason = std.text.lower(tidy_str(data, "releaseSource").trim().clone())
-                if reason.is_empty() { reason = std.text.lower(tidy_str(data, "grabbedFrom")) }
-                if reason.contains("rss") || reason.contains("manual") || reason.contains("interactive") { continue }
-                let found = rows.len()
-                for i in 0..rows.len() {
-                    if rows[i].item != item || rows[i].rejected || rows[i].at > stamp || stamp - rows[i].at > 900 { continue }
-                    if found != rows.len() { found = rows.len(); break }
-                    found = i
-                }
-                if found == rows.len() || rows[found].grab != 0 { continue }
-                taken.insert(pair)
-                rows[found].grab = stamp
-                rows[found].download = id.clone()
-                rows[found].source = source_name(tidy_str(data, "indexer"))
-                rows[found].release = digest(std.text.lower(tidy_str(e, "sourceTitle").trim().clone()))
-            } else {
-                for i in 0..rows.len() {
-                    if rows[i].item != item || rows[i].download != id || rows[i].grab > stamp { continue }
-                    if event == "downloadFailed" && !rows[i].imported { rows[i].failed = true }
-                    if event == "downloadFolderImported" {
-                        rows[i].failed = false
-                        rows[i].complete = true
-                        rows[i].imported = true
-                        if (latest.get_cloned(item) ?? "") == id { paths.insert(i, tidy_str(data, "importedPath")) }
-                    }
-                    break
-                }
+    // Phase 0 may only own a non-rejected row. Linked buckets keep row order.
+    let item_head = Map.new<u64, u64>()
+    let item_tail = Map.new<u64, u64>()
+    let item_next: Vec<u64> = Vec.with_capacity(rows.len())
+    for _ in 0..rows.len() { item_next.push(std.u64.MAX) }
+    for i in 0..rows.len() {
+        if rows[i].rejected { continue }
+        let item = rows[i].item
+        if item_head.get_cloned(item) is .Some(_) {
+            let tail = item_tail.get_cloned(item) ?? 0
+            item_next[tail] = i
+            item_tail.insert(item, i)
+        } else {
+            item_head.insert(item, i)
+            item_tail.insert(item, i)
+        }
+    }
+    let j = std.num.min(history.len(), 250)
+    while j > 0 {
+        j -= 1
+        let e = tidy_at(history, j)
+        let event = tidy_str(e, "eventType")
+        let item = tidy_num(e, field)
+        let stamp = release_time(tidy_str(e, "date"))
+        let id = digest(tidy_str(e, "downloadId"))
+        if stamp == 0 || stamp > now || item == 0 { continue }
+        if event == "downloadFolderImported" { latest.insert(item, id.clone()) }
+        if id.is_empty() || event != "grabbed" { continue }
+        let pair = "$item:$id"
+        if taken.contains(pair) { continue }
+        let data = tidy_field(e, "data")
+        // UserInvokedSearch is also used for command API searches;
+        // it is not a manual selection from interactive results.
+        let reason = std.text.lower(tidy_str(data, "releaseSource").trim().clone())
+        if reason.is_empty() { reason = std.text.lower(tidy_str(data, "grabbedFrom")) }
+        if reason.contains("rss") || reason.contains("manual") || reason.contains("interactive") { continue }
+        let found = rows.len()
+        let cursor = item_head.get_cloned(item) ?? std.u64.MAX
+        while cursor != std.u64.MAX {
+            let i = cursor
+            cursor = item_next[i]
+            if rows[i].at > stamp || stamp - rows[i].at > 900 { continue }
+            if found != rows.len() { found = rows.len(); break }
+            found = i
+        }
+        if found == rows.len() || rows[found].grab != 0 { continue }
+        taken.insert(pair)
+        rows[found].grab = stamp
+        rows[found].download = id.clone()
+        rows[found].source = source_name(tidy_str(data, "indexer"))
+        rows[found].release = digest(std.text.lower(tidy_str(e, "sourceTitle").trim().clone()))
+    }
+    // Phase 1 matches downloads written by phase 0 or present initially,
+    // including rejected rows. The first row in display order still wins.
+    let down_head = Map.new<str, u64>()
+    let down_tail = Map.new<str, u64>()
+    let down_next: Vec<u64> = Vec.with_capacity(rows.len())
+    for _ in 0..rows.len() { down_next.push(std.u64.MAX) }
+    for i in 0..rows.len() {
+        if rows[i].download.is_empty() { continue }
+        let key = "${rows[i].item}:${rows[i].download}"
+        if down_head.get_cloned(key) is .Some(_) {
+            let tail = down_tail.get_cloned(key) ?? 0
+            down_next[tail] = i
+            down_tail.insert(key, i)
+        } else {
+            down_head.insert(key.clone(), i)
+            down_tail.insert(key, i)
+        }
+    }
+    let j = std.num.min(history.len(), 250)
+    while j > 0 {
+        j -= 1
+        let e = tidy_at(history, j)
+        let event = tidy_str(e, "eventType")
+        if event == "grabbed" { continue }
+        let item = tidy_num(e, field)
+        let stamp = release_time(tidy_str(e, "date"))
+        let id = digest(tidy_str(e, "downloadId"))
+        if stamp == 0 || stamp > now || item == 0 || id.is_empty() { continue }
+        let data = tidy_field(e, "data")
+        let key = "$item:$id"
+        let cursor = down_head.get_cloned(key) ?? std.u64.MAX
+        while cursor != std.u64.MAX {
+            let i = cursor
+            cursor = down_next[i]
+            if rows[i].item != item || rows[i].download != id || rows[i].grab > stamp { continue }
+            if event == "downloadFailed" && !rows[i].imported { rows[i].failed = true }
+            if event == "downloadFolderImported" {
+                rows[i].failed = false
+                rows[i].complete = true
+                rows[i].imported = true
+                if (latest.get_cloned(item) ?? "") == id { paths.insert(i, tidy_str(data, "importedPath")) }
             }
+            break
         }
     }
     paths
@@ -168,13 +218,34 @@ priv fn observed_queue(mut obs: Observations, raw: str, tv: bool) {
     if !obs.writable || obs.rows.is_empty() { return }
     let root = std.json.Value.parse(raw) ?? return
     let queue = tidy_field(root, "records")
+    if queue.len() == 0 { return }
+    let head = Map.new<str, u64>()
+    let tail = Map.new<str, u64>()
+    let next: Vec<u64> = Vec.with_capacity(obs.rows.len())
+    for _ in 0..obs.rows.len() { next.push(std.u64.MAX) }
+    for i in 0..obs.rows.len() {
+        if obs.rows[i].download.is_empty() { continue }
+        let key = "${obs.rows[i].item}:${obs.rows[i].download}"
+        if head.get_cloned(key) is .Some(_) {
+            let last = tail.get_cloned(key) ?? 0
+            next[last] = i
+            tail.insert(key, i)
+        } else {
+            head.insert(key.clone(), i)
+            tail.insert(key, i)
+        }
+    }
     for j in 0..queue.len() {
         let row = tidy_at(queue, j)
         if std.text.lower(tidy_str(row, "status")) != "completed" { continue }
         let id = digest(tidy_str(row, "downloadId"))
         let item = tidy_num(row, if tv { "episodeId" } else { "movieId" })
         if id.is_empty() { continue }
-        for i in 0..obs.rows.len() {
+        let key = "$item:$id"
+        let cursor = head.get_cloned(key) ?? std.u64.MAX
+        while cursor != std.u64.MAX {
+            let i = cursor
+            cursor = next[i]
             if obs.rows[i].item == item && obs.rows[i].download == id && !obs.rows[i].complete {
                 obs.rows[i].complete = true
                 obs.changed = true

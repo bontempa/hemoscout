@@ -1,5 +1,11 @@
 # Changes
 
+## 1.0.1
+
+- Refresh the dashboard and Activity with fewer verified store reads; queue issues arrive with the overview.
+- Index history and queue matching so large outcome views stay linear, and stop cutoff pagination once every unknown movie is classified.
+- Wake the idle scheduler at the next due task or settings change instead of every second, and drain complete app replies before checking their size and deadline.
+
 ## 1.0.0
 
 - Start with Docker Compose and set a password in the browser. Add apps, test connections and preview searches before going live.

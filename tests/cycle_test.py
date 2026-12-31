@@ -236,6 +236,17 @@ class Cycle(Case):
         self.commands([5, 6])
         self.assertEqual(self.status()["unreleased"], 5)
 
+    def test_upgrade_stops_cutoff_pages_once_unknown_movies_classified(self):
+        self.configure(missing="no", upgrade="yes", upgrade_batch=5, upgrade_per_hour=0)
+        self.r.data[C] = [movie(i, hasFile=True) for i in range(1, 151)]
+        self.r.data["movie"] = [
+            movie(7, hasFile=True),
+            movie(200, hasFile=True, movieFile=dict(qualityCutoffNotMet=False)),
+        ]
+        self.run_app()
+        self.commands([200])
+        self.assertEqual(len(calls(self.r, C)), 1)
+
     def test_boundaries_at_same_unix_second(self):
         # Anchor fixtures just after a tick; reject crossed ticks rather than testing the wrong second.
         self.configure(

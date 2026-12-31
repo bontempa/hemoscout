@@ -132,11 +132,17 @@ priv fn call_app(a: App, key: str, method: str, path: str, body: str, seconds: u
             if sent == tx.len() { std.sys.Poll.modify(mut poll, fd.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail gone }
             continue
         }
-        match try std.sys.Net.recv_upto(fd, mut rx, 262144) {
-            .Ok(n) => { if n == 0 { break } }
-            .Err(e) => { if e.kind != .WouldBlock { fail gone } }
+        let eof = false
+        while true {
+            let n = match try std.sys.Net.recv_upto(fd, mut rx, 262144) {
+                .Ok(n) => n
+                .Err(e) => { if e.kind != .WouldBlock { fail gone }; break }
+            }
+            if n == 0 { eof = true; break }
+            if rx.len() > REPLY_LIMIT { fail Problem { message: "reply from ${a.name} is too large" } }
+            if std.sys.Clock.now() >= until { fail Problem { message: "${a.name} took too long" } }
         }
-        if rx.len() > REPLY_LIMIT { fail Problem { message: "reply from ${a.name} is too large" } }
+        if eof { break }
     }
     reply_text(rx.view_of())?
 }

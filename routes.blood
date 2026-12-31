@@ -83,10 +83,18 @@ priv fn route(mut s: Server, mut poll: std.sys.Poller, mut pool: Helpers, mut sl
     let kind = parts[2].clone()
     if parts.len() == 3 {
         if req.post { return wrong }
-        if kind == "overview" || kind == "events" { refresh_history(mut s)? }
-        if kind == "overview" { return Reply { body: overview(s,now)? } }
+        if kind == "overview" {
+            let ui = url.len() == 2 && url[1] == "ui=1"
+            let sections: Vec<str> = if ui { ["events", "queue", "reviews"] } else { ["events", "queue"] }
+            let data = store_read_many(s.options.state, sections)?
+            s.history = history_rows(data[0].clone())?
+            let raw = overview(s, now, data[1].clone())?
+            if ui { return Reply { body: overview_review(raw, data[2].clone())? } }
+            return Reply { body: raw }
+        }
         if kind == "review" { return Reply { body: store_read(s.options.state, "reviews")? } }
         if kind == "events" {
+            refresh_history(mut s)?
             let q = event_query(if url.len() > 1 { url[1].clone() } else { "" })?
             if !q.app.is_empty() && !has_app(s.rules,q.app) { return missing }
             return Reply { body: std.json.encode(event_page(s.history,q)) }

@@ -186,7 +186,22 @@ priv fn payloads(mut db: bsqlite.Database, op: StoreOp) -> str needs { std.sys.F
     result
 }
 
-priv fn store_tx(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+priv fn section_result(mut db: bsqlite.Database, op: StoreOp) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let bad = Problem { message: "invalid history database or migration marker" }
+    let result = payloads(mut db, op)?
+    if op.section == "queue" {
+        let rows = std.json.decode<Vec<TidyState>>(result) ?? fail bad
+        if rows.len() != 1 || rows[0].job != "queue" { fail bad }
+        let state = rows[0].clone()
+        state.marks = std.json.decode<Vec<TidyMark>>(payloads(mut db, StoreOp { section: "retries" })?) ?? fail bad
+        return std.json.encode(state)
+    }
+    result
+}
+
+/// One admission, snapshot checksum and lock protect every section in the
+/// transaction. Extra sections never reuse a previous request's verification.
+priv fn store_tx_many(dir: str, op: StoreOp, more: Vec<StoreOp>) -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
     let path = "$dir/store/records.sqlite"
     history_private("$dir/store", true)?
     // Short lease independent of the job lock: web reads never wait for an Arr call.
@@ -203,6 +218,7 @@ priv fn store_tx(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Ra
     let prior = db.query("SELECT stamp FROM snapshot")?
     if prior.len() != 1 || history_cell(prior, 0, 0)? != "$marker:${history_checksum(mut db)?}" { fail bad }
     if op.write {
+        if !more.is_empty() { fail Problem { message: "cannot bundle sections into a write transaction" } }
         if !op.append {
             let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(op.section)]
             let _ = db.exec_params("DELETE FROM records WHERE section=?", params.view_of())?
@@ -214,29 +230,47 @@ priv fn store_tx(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Ra
             insert_rows(mut db, "reviews", rows)?
         }
         seal(mut db, marker)?
-        return ""
+        return []
     }
-    let result = payloads(mut db, op)?
-    if op.section == "queue" {
-        let rows = std.json.decode<Vec<TidyState>>(result) ?? fail bad
-        if rows.len() != 1 || rows[0].job != "queue" { fail bad }
-        let state = rows[0].clone()
-        state.marks = std.json.decode<Vec<TidyMark>>(payloads(mut db, StoreOp { section: "retries" })?) ?? fail bad
-        result = std.json.encode(state)
-    }
+    let results: Vec<str> = []
+    results.push(section_result(mut db, op)?)
+    for extra in more { results.push(section_result(mut db, extra)?) }
     let _ = db.exec("COMMIT")?
-    result
+    results
 }
 
-priv fn store_query(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
-    store_tx(dir, op) catch {
+priv fn store_tx(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError, bsqlite.Error } {
+    let write = op.write
+    let extra: Vec<StoreOp> = []
+    let results = store_tx_many(dir, op, extra)?
+    if write { return "" }
+    results[0].clone()
+}
+
+priv fn store_query_many(dir: str, op: StoreOp, more: Vec<StoreOp>) -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    store_tx_many(dir, op, more) catch {
         Problem { message, .. } => fail Problem { message: message.clone() }
         _ => fail Problem { message: "history database busy, unreadable or damaged" }
     }
 }
 
+priv fn store_query(dir: str, op: StoreOp) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    let extra: Vec<StoreOp> = []
+    let results = store_query_many(dir, op, extra)?
+    results[0].clone()
+}
+
 priv fn store_read(dir: str, section: str) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
     store_query(dir, StoreOp { section: section.clone() })?
+}
+
+priv fn store_read_many(dir: str, sections: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    if sections.is_empty() { fail Problem { message: "no history section requested" } }
+    let first = StoreOp { section: sections[0].clone() }
+    let more: Vec<StoreOp> = []
+    let i: u64 = 1
+    while i < sections.len() { more.push(StoreOp { section: sections[i].clone() }); i += 1 }
+    store_query_many(dir, first, more)?
 }
 
 /// Storage faults must escape per-item Problem handlers, never be treated

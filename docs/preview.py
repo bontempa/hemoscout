@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.0.0'
+VERSION = '1.0.1'
 TITLES = ['A Map of Hollow Comets', 'Kilnlight Harbour · S02E07', 'Postcards from Eridane',
           'Ferry to Copper Nine · S01E03', 'The Thirteenth Sundial', 'Meadow Circuit · S03E11',
           'Orbits of the Lemon Sea', 'Blackbird Tram · S02E02', 'Antenna for a Paper Town',
@@ -77,7 +77,10 @@ def event(name, label, at, kind='missing', trigger='scheduled'):
 
 
 def get(path, q):
-    if path == '/api/overview': return overview()
+    if path == '/api/overview':
+        data = overview()
+        if q.get('ui') == '1': data['review'] = []
+        return data
     if path == '/api/review': return []
     if path == '/api/settings': return settings()
     if path == '/api/settings/test': return dict(running=False, ok=True, message=message)

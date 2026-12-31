@@ -370,22 +370,28 @@ priv fn note_cutoff(mut c: Cycle, items: Vec<Candidate>, page: u64) {
 /// Some versions omit the per-file cutoff flag. Complete the bounded list
 /// only when necessary, reusing pages fetched by the cutoff pass.
 priv fn check_movies(mut c: Cycle, a: App, key: str, movies: Vec<Candidate>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
-    for item in movies {
-        if item.cutoff_checked { continue }
-        let page: u64 = 1
-        while page == 1 || (page - 1) * 50 < c.status.cutoff {
-            if page > 10 { break }
-            if !c.cutoff_pages.contains(page) {
-                let rows = wanted_page(a, key, "cutoff", page)?
-                c.status.cutoff = rows.total
-                note_cutoff(mut c, rows.items, page)
-            }
-            page += 1
+    let needed = false
+    for movie in movies { if !movie.cutoff_checked { needed = true; break } }
+    if !needed { return }
+    let page: u64 = 1
+    while page == 1 || (page - 1) * 50 < c.status.cutoff {
+        if page > 10 { break }
+        let pending = false
+        for movie in movies {
+            if !movie.cutoff_checked && !c.unmet.contains(movie.id) { pending = true; break }
         }
-        if c.unmet.len() < c.status.cutoff {
-            for movie in movies { if !movie.cutoff_checked { c.unmet.insert(movie.id) } }
+        // Every movie whose cutoff state is unknown has already appeared in
+        // the cutoff list; fetching further pages cannot change any decision.
+        if !pending { return }
+        if !c.cutoff_pages.contains(page) {
+            let rows = wanted_page(a, key, "cutoff", page)?
+            c.status.cutoff = rows.total
+            note_cutoff(mut c, rows.items, page)
         }
-        break
+        page += 1
+    }
+    if c.unmet.len() < c.status.cutoff {
+        for movie in movies { if !movie.cutoff_checked { c.unmet.insert(movie.id) } }
     }
 }
 

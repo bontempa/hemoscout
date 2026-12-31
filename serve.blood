@@ -11,6 +11,24 @@ priv fn prepare_server_store(dir: str) needs { std.sys.Random, std.os.Libc, std.
     ensure_store(dir)?
 }
 
+const RECHECK_NS: u64 = 60000000000
+
+priv fn add_ns(now: u64, delta: u64) -> u64 {
+    if now > std.u64.MAX - delta { std.u64.MAX } else { now + delta }
+}
+
+/// Sleep until the next due task, but no longer than one wall-clock recheck
+/// interval so large deadlines and clock changes cannot strand the loop.
+priv fn schedule_due(tasks: Vec<Task>, paused: Vec<str>, wall: u64, now: u64) -> u64 needs { std.sys.Clock } {
+    let bound = add_ns(now,RECHECK_NS)
+    let next = next_wake(tasks,paused,wall)
+    if next == std.u64.MAX { return bound }
+    if next <= wall { return now }
+    let wait = next - wall
+    if wait >= RECHECK_NS / 1000000000 { return bound }
+    add_ns(now,wait * 1000000000)
+}
+
 priv fn close_listeners(move listeners: Vec<std.os.Fd>) needs { std.sys.Net } {
     for fd in move listeners { std.sys.Net.close_quiet(move fd) }
 }
@@ -103,15 +121,21 @@ priv fn run_server(o: Options, bundle: Bundle) needs { std.os.Libc, std.sys.Net,
     defer close_clients(mut poll, move clients)
     let next_token: u64 = 6
     let due = std.sys.Clock.now()
+    let cred_due = due
+    let retry_until: u64 = 0
     while true {
         let now = std.sys.Clock.now()
-        if now >= due {
-            // Recovery can run from the terminal while the server is up.
-            // Never revert a running instance to setup on deletion or I/O failure.
+        // Recovery can run from the terminal while the server is up.
+        // Never revert a running instance to setup on deletion or I/O failure.
+        if now >= cred_due {
             if !s.password_file.is_empty() {
                 let fresh = password_hash(s.password_file) ?? ""
                 if !fresh.is_empty() && !same(fresh,state.phc) { state.phc = fresh; state.sessions = [] }
             }
+            cred_due = if s.password_file.is_empty() { std.u64.MAX } else { add_ns(now,1000000000) }
+        }
+        if now >= due {
+            let retry = false
             if !slot.is_some() {
                 tick(mut state, mut poll, mut slot) catch {
                     Problem { message, .. } => {
@@ -121,14 +145,26 @@ priv fn run_server(o: Options, bundle: Bundle) needs { std.os.Libc, std.sys.Net,
                             } else { std.sys.Stdio.eprintln("hemoscout: $message") }
                         }
                         state.warning = message.clone()
+                        retry = true
                     }
                 }
             }
-            now = std.sys.Clock.now()
-            due = now + 1000000000
+            let now_task = std.sys.Clock.now()
+            now = now_task
+            if retry {
+                retry_until = add_ns(now_task,1000000000)
+                due = retry_until
+            } else if slot.is_some() {
+                retry_until = 0
+                due = add_ns(now_task,RECHECK_NS)
+            } else {
+                retry_until = 0
+                let next = schedule_due(state.tasks,state.paused,now_seconds(),now_task)
+                due = if next <= now_task { add_ns(now_task,1000000000) } else { next }
+            }
         }
         reap_helpers(mut state,mut poll,mut pool,mut clients,now)
-        let wake = due
+        let wake = std.num.min(cred_due,due)
         if !pool.workers.is_empty() { wake = std.num.min(wake,now+10000000) }
         // If procfs is unavailable, look at the private capture stream on a short beat.
         if slot.is_some() && state.pipe < 0 { wake = std.num.min(wake, now + 50000000) }
@@ -145,12 +181,15 @@ priv fn run_server(o: Options, bundle: Bundle) needs { std.os.Libc, std.sys.Net,
             wake = std.num.min(wake, clients[i].io.until)
             i += 1
         }
-        let timeout: Option<u64> = .Some(if wake > now { wake-now } else { 0 })
+        let timeout: Option<u64> = if wake == std.u64.MAX { .None }
+            else { .Some(std.num.min(if wake > now { wake-now } else { 0 },RECHECK_NS)) }
         let _ = std.sys.Poll.wait(mut poll, mut events, timeout)?
         for e in events {
             if e.token.raw == 2 { let _ = std.sys.Signals.try_recv(watcher)?; return }
         }
+        let had_job = state.job.is_some()
         update(mut state, mut poll, mut slot)
+        let changed = had_job && !state.job.is_some()
         if !slot.is_some() && !pool.previous.is_empty() { close_files(std.mem.replace(mut pool.previous,[])) }
         for e in events {
             if e.token.raw >= 4 && e.token.raw < 4+listeners.len() {
@@ -163,7 +202,16 @@ priv fn run_server(o: Options, bundle: Bundle) needs { std.os.Libc, std.sys.Net,
                         resume[index] = std.sys.Clock.now() + ACCEPT_BACKOFF
                     }
                 }
-            } else if e.token.raw != 3 { client_event(mut state, mut poll, mut pool, mut slot, mut clients, e) }
+            } else if e.token.raw != 3 {
+                client_event(mut state, mut poll, mut pool, mut slot, mut clients, e)
+                changed = true
+            }
+        }
+        if changed {
+            let now_end = std.sys.Clock.now()
+            let next = if slot.is_some() { add_ns(now_end,RECHECK_NS) }
+                else { schedule_due(state.tasks,state.paused,now_seconds(),now_end) }
+            if retry_until > now_end && next < retry_until { due = retry_until } else { due = next }
         }
     }
 }

@@ -10,14 +10,18 @@ priv fn web_file(path: str, fallback: str) -> str needs { std.sys.Fs } fails { P
     std.text.from_utf8_lossy(bytes.view_of())
 }
 
-priv fn refresh_history(mut s: Server) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
-    let text = store_read(s.options.state, "events")?
-    s.history = []
+priv fn history_rows(text: str) -> Vec<Event> fails { Problem } {
+    let rows: Vec<Event> = []
     for line in text.split("\n") {
         if line.is_empty() { continue }
         let e = std.json.decode<Event>(line) ?? fail Problem { message: "invalid event" }
-        s.history.push(e)
+        rows.push(e)
     }
+    rows
+}
+
+priv fn refresh_history(mut s: Server) needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem } {
+    s.history = history_rows(store_read(s.options.state, "events")?)?
 }
 
 pub struct EventQuery {
@@ -136,7 +140,12 @@ pub struct TidyCard {
     pub summary: str = ""
 }
 
-priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Random, std.os.Libc, std.sys.Fs } fails { Problem, std.json.Bad } {
+priv fn tidy_data(dir: str, name: str, queue_data: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if name == "queue" { return queue_data.clone() }
+    web_file("$dir/tidy-$name.json","{}")?
+}
+
+priv fn overview(s: Server, now: u64, queue_data: str) -> str needs { std.sys.Clock, std.os.Libc, std.sys.Fs } fails { Problem, std.json.Bad } {
     let dir = s.options.state.clone()
     let apps = ""
     let tidy: Vec<TidyCard> = []
@@ -149,7 +158,7 @@ priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Rand
             if !apps.is_empty() { apps.push(",") }
             apps.push(app_json(dir,s.rules.apps[i],t,s.paused.contains(name),active,now)?)
         } else {
-            let data = if name == "queue" { store_read(dir, "queue")? } else { web_file("$dir/tidy-$name.json","{}")? }
+            let data = tidy_data(dir, name, queue_data)?
             let c = std.json.Cursor.new(std.bytes.of_str(data))
             let card = TidyCard { job: name.clone(), live: t.live, checked: c.u64_or("checked",0)?, ok: c.bool_or("ok",false)?, summary: c.str_or("summary","")? }
             if t.failed && !active && card.checked < t.start.at { card.ok = false; card.summary = "Job failed before it saved a result." }
@@ -159,6 +168,16 @@ priv fn overview(s: Server, now: u64) -> str needs { std.sys.Clock, std.sys.Rand
     let days = chart_days(s.history,s.rules.apps,now)
     let open = !s.rules.server.lan.is_empty()
     "{\"now\":$now,\"version\":\"$VERSION\",\"passwordless_lan\":$open,\"apps\":[$apps],\"tidy\":${std.json.encode(tidy)},\"running\":${std.json.encode(s.job)},\"days\":${std.json.encode(days)},\"warning\":${std.json.encode(s.warning)}}"
+}
+
+/// Pair the rendered overview with the review rows read in the same store
+/// transaction, so one browser refresh verifies the store once.
+priv fn overview_review(raw: str, reviews: str) -> str fails { Problem } {
+    let bad = Problem { message: "invalid history database or migration marker" }
+    let rows = std.json.decode<Vec<ReviewItem>>(reviews) ?? fail bad
+    if raw.is_empty() || !raw.ends_with("}") { fail bad }
+    let prefix = raw[0..raw.len()-1].clone()
+    "${prefix},\"review\":${std.json.encode(rows)}}"
 }
 
 @derive(std.Json)

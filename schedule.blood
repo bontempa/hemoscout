@@ -100,6 +100,20 @@ priv fn next_eligible(t: Task, now: u64) -> u64 needs { std.sys.Clock } {
     std.u64.MAX
 }
 
+/// Earliest time any active task can next become eligible, so an idle server
+/// can sleep until then instead of ticking every second.
+priv fn next_wake(tasks: Vec<Task>, paused: Vec<str>, now: u64) -> u64 needs { std.sys.Clock } {
+    let wake: Option<u64> = .None
+    for i in 0..tasks.len() {
+        let t = tasks[i].clone()
+        if t.start.what == "run" && paused.contains(t.start.app) { continue }
+        let at = next_eligible(t, now)
+        if at == std.u64.MAX { continue }
+        if wake is .None || at < (wake ?? at) { wake = .Some(at) }
+    }
+    wake ?? std.u64.MAX
+}
+
 priv fn due_index(tasks: Vec<Task>, paused: Vec<str>, now: u64) -> Option<u64> needs { std.sys.Clock } {
     let earliest = now
     let chosen: Option<u64> = .None

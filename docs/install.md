@@ -56,7 +56,7 @@ The starter settings listen on every address. To keep the page on this machine, 
 
 1. Pause scheduling and wait for active jobs to finish. Stop the service with `docker compose stop hemoscout`.
 2. Back up **all** of `./config` privately, including keys, password hash and `state/`. Include external secret files if configured. Preserve ownership and permissions. For native installs back up both default directories. For older JSON records, follow the [migration steps](migration.md) before starting.
-3. Run `docker compose pull hemoscout` and `docker compose up -d hemoscout`. Check the page, history and limits before resuming. Tag `1` tracks the major version, `1.0` the minor version, and `1.0.0` pins a release. `latest` follows new releases.
+3. Run `docker compose pull hemoscout` and `docker compose up -d hemoscout`. Check the page, history and limits before resuming. Tag `1` tracks the major version, `1.0` the minor version, and `1.0.1` pins a release. `latest` follows new releases.
 
 For a restore, stop all writers first. Restore the whole matching set. Don’t resume from stale state without accounting for newer searches: lost attempts can repeat.
 

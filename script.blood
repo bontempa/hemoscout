@@ -673,11 +673,11 @@ function navigate(){
 async function refresh(){
   const id=++serial;
   try{
-    const [d,review,config]=await Promise.all([api('api/overview'),api('api/review'),api('api/settings')]);
+    const [d,config]=await Promise.all([api('api/overview?ui=1'),api('api/settings')]);
     if(id!==serial)return;
     settings=config;display(true);lastData=d;$('#out').hidden=!!d.passwordless_lan||session.proxy;
-    queueRows=review;
-    const decisions=review.filter(reviewOpen).length;
+    queueRows=d.review||[];
+    const decisions=queueRows.filter(reviewOpen).length;
     views.count('review',decisions||null,'warn');
     navigate();summary(d,decisions);renderQueue();
     if(tab==='waiting'){

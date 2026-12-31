@@ -82,6 +82,77 @@ test "releaseSource takes precedence over legacy source, command grabs are user 
     assert rows[3].grab == 71 && rows[3].source == "A" && rows[5].grab == 71
 }
 
+test "indexed history matching preserves order, ambiguity and phase mutation" {
+    let events = std.json.Value.parse("""
+        [{"eventType":"grabbed","movieId":1,"date":"1970-01-01T00:16:40Z","downloadId":"one","data":{"indexer":"A"}},
+         {"eventType":"grabbed","movieId":2,"date":"1970-01-01T00:16:40Z","downloadId":"two","data":{"indexer":"B"}},
+         {"eventType":"grabbed","movieId":3,"date":"1970-01-01T00:16:40Z","downloadId":"three","data":{"indexer":"C"}},
+         {"eventType":"downloadFailed","movieId":2,"date":"1970-01-01T00:16:41Z","downloadId":"two"},
+         {"eventType":"downloadFolderImported","movieId":2,"date":"1970-01-01T00:16:42Z","downloadId":"two","data":{"importedPath":"/new"}},
+         {"eventType":"downloadFailed","movieId":3,"date":"1970-01-01T00:16:41Z","downloadId":"three"}]
+        """)?
+    let rows: Vec<Attempt> = [
+        Attempt { at: 900, item: 1, kind: "missing" },
+        Attempt { at: 950, item: 1, kind: "missing" },
+        Attempt { at: 900, item: 2, rejected: true, kind: "missing" },
+        Attempt { at: 950, item: 2, kind: "missing" },
+        Attempt { at: 1000, item: 3, kind: "missing" },
+        Attempt { at: 0, item: 3, kind: "missing" }]
+    let paths = match_history(mut rows, events, false, 2000)
+    assert rows[0].grab == 0 && rows[1].grab == 0
+    assert rows[2].grab == 0
+    assert rows[3].grab == 1000 && rows[3].download == digest("two")
+    assert rows[3].source == "B" && rows[3].imported && rows[3].complete && !rows[3].failed
+    assert paths.get_cloned(3) == .Some("/new")
+    assert rows[4].grab == 1000 && rows[4].source == "C" && rows[4].failed && !rows[4].imported
+    assert rows[5].grab == 0
+    // Phase 1 keeps display order and still sees rejected rows.
+    let shared = digest("shared")
+    let prepared: Vec<Attempt> = [
+        Attempt { at: 50, item: 7, download: shared.clone(), grab: 40, rejected: true, kind: "missing" },
+        Attempt { at: 50, item: 7, download: shared.clone(), grab: 40, kind: "missing" }]
+    let imported = std.json.Value.parse("""
+        [{"eventType":"downloadFolderImported","movieId":7,"date":"1970-01-01T00:01:00Z","downloadId":"shared","data":{"importedPath":"/first"}}]
+        """)?
+    let first = match_history(mut prepared, imported, false, 100)
+    assert first.get_cloned(0) == .Some("/first")
+    assert prepared[0].imported && !prepared[1].imported
+}
+
+test "indexed queue observations complete every duplicate row" {
+    let shared = digest("shared")
+    let obs = Observations { writable: true }
+    obs.rows.push(Attempt { at: 10, item: 5, download: shared.clone(), kind: "missing" })
+    obs.rows.push(Attempt { at: 11, item: 6, download: shared.clone(), kind: "missing" })
+    obs.rows.push(Attempt { at: 12, item: 5, download: shared.clone(), kind: "missing", complete: true })
+    obs.rows.push(Attempt { at: 13, item: 5, download: digest("other"), kind: "missing" })
+    let raw = """
+        {"records":[{"status":"Completed","movieId":5,"downloadId":"shared"},{"status":"completed","movieId":6,"downloadId":"shared"}]}
+        """
+    observed_queue(mut obs, raw, false)
+    assert obs.changed
+    assert obs.rows[0].complete && obs.rows[1].complete && obs.rows[2].complete && !obs.rows[3].complete
+}
+
+test "large indexed history stays linear in observations and events" {
+    provide { std.sys.Clock.Live } {
+        let rows: Vec<Attempt> = []
+        for i in 0..4096 { rows.push(Attempt { at: 1000 - (i % 901), item: i + 1, kind: "missing" }) }
+        let raw = "["
+        for i in 0..250 {
+            if i > 0 { raw.push(",") }
+            raw.push("{\"eventType\":\"grabbed\",\"movieId\":${i + 1},\"date\":\"1970-01-01T00:16:40Z\",\"downloadId\":\"d${i}\",\"data\":{\"indexer\":\"I${i}\"}}")
+        }
+        raw.push("]")
+        let events = std.json.Value.parse(raw)?
+        let start = std.sys.Clock.now()
+        let _ = match_history(mut rows, events, false, 2000)
+        assert std.sys.Clock.now() - start < 2000000000
+        for i in 0..250 { assert rows[i].grab == 1000 }
+        assert rows[250].grab == 0
+    }
+}
+
 test "learning survives two long cooldowns but expires, replay cannot multiply failures" {
     let snapshot: Vec<Attempt> = [Attempt { item: 1, at: 1, kind: "upgrade", failed: true }]
     let once = compact_learning([], snapshot, 1)
