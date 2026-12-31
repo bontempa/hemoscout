@@ -1,6 +1,6 @@
 Package {
     name: "hemoscout"
-    version: "1.0.1"
+    version: "1.0.2"
     toolchain: "0.0.28"
     entry: "hemoscout.main"
     ffi: Ffi {

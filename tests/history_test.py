@@ -166,3 +166,84 @@ class History(Case):
         self.assertEqual(self.query("events", "radarr"), self.lines()[-2:-202:-1])
         self.assertEqual(self.query("events", "sonarr"), self.lines()[-1:])
         self.cli("history", "unknown", code=2)
+
+    def test_append_digest_matches_full_checksum_and_rolls_back(self):
+        import hashlib
+        self.r.data["wanted/missing"] = [movie(2)]
+        self.seed([search(1)])
+        self.seed([event(0)], "events.jsonl")
+        self.assertEqual(self.query("searches"), self.ledger())
+        path = self.state / DB
+        marker = (self.state / "store.version").read_text()
+
+        def expected(db):
+            digest = hashlib.sha256()
+            for row in db.execute("SELECT section,app,payload FROM records ORDER BY id"):
+                for value in row:
+                    raw = value.encode("utf-8")
+                    digest.update(f"{len(raw)}:".encode() + raw)
+            return marker + ":" + digest.hexdigest()
+
+        with closing(sqlite3.connect(path)) as db:
+            before = db.execute("SELECT count(*) FROM records").fetchone()[0]
+            self.assertEqual(db.execute("SELECT stamp FROM snapshot").fetchall(), [(expected(db),)])
+        self.cli("run", "radarr")
+        self.commands([2])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(db.execute("SELECT stamp FROM snapshot").fetchall(), [(expected(db),)])
+            after = db.execute("SELECT count(*) FROM records").fetchone()[0]
+        self.assertGreater(after, before)
+        events, searches = self.query("events"), self.query("searches")
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TRIGGER refuse_append_seal BEFORE DELETE ON snapshot "
+                       "BEGIN SELECT RAISE(ABORT, 'fixture abort'); END")
+            db.commit()
+        self.r.writes.clear()
+        self.r.before.clear()
+        self.r.data["wanted/missing"] = [movie(3)]
+        self.cli("run", "radarr", code=1)
+        self.assertEqual(self.r.writes, [])
+        self.assertEqual(self.query("events"), events)
+        self.assertEqual(self.query("searches"), searches)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0], after)
+            self.assertEqual(db.execute("SELECT stamp FROM snapshot").fetchall(), [(expected(db),)])
+            db.execute("DROP TRIGGER refuse_append_seal")
+            db.commit()
+        self.r.data["wanted/missing"] = [movie(3)]
+        self.cli("run", "radarr")
+        self.commands([3])
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT stamp FROM snapshot").fetchall(), [(expected(db),)])
+        self.assertNotEqual(self.query("events"), events)
+
+    def test_trigger_pruning_append_reseals_actual_rows(self):
+        import hashlib
+        self.r.data["wanted/missing"] = [movie(2)]
+        original = event(0)
+        self.seed([original], "events.jsonl")
+        self.assertEqual(self.query("events"), [original])
+        path = self.state / DB
+        marker = (self.state / "store.version").read_text()
+
+        def expected(db):
+            digest = hashlib.sha256()
+            for row in db.execute("SELECT section,app,payload FROM records ORDER BY id"):
+                for value in row:
+                    raw = value.encode("utf-8")
+                    digest.update(f"{len(raw)}:".encode() + raw)
+            return marker + ":" + digest.hexdigest()
+
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("CREATE TRIGGER prune AFTER INSERT ON records WHEN new.id>1 "
+                       "BEGIN DELETE FROM records WHERE id=1; END")
+            db.commit()
+        self.cli("run", "radarr")
+        self.commands([2])
+        events = self.query("events")
+        self.assertNotIn(original, events)
+        self.assertGreater(len(events), 0)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+            self.assertEqual(db.execute("SELECT stamp FROM snapshot").fetchall(), [(expected(db),)])

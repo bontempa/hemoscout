@@ -40,18 +40,24 @@ priv fn curl_call(method: str, url: str, headers: Vec<str>, body: str, seconds: 
     let child = std.sys.spawn_io(cmd, opts) ?? fail Problem { message: "HTTPS needs curl on the PATH" }
     let until = std.sys.Clock.now() + (seconds + 2) * 1000000000
     let out = std.bytes.Bytes.new()
+    let too_big = false
     let good = (try child.write_all(std.bytes.of_str(config))).is_ok()
     child.close_stdin()
     while good {
         let now = std.sys.Clock.now()
-        if now >= until || out.len() > CURL_REPLY + 16 { good = false; break }
+        if now >= until { good = false; break }
+        if out.len() > CURL_REPLY + 16 { good = false; too_big = true; break }
         let n = child.read_stdout_within(mut out, until - now) ?? { good = false; break }
         if n == 0 { break }
     }
-    if !good { std.sys.IoChild.abort(move child); fail Problem { message: "no answer" } }
+    if !good {
+        std.sys.IoChild.abort(move child)
+        if too_big { fail Problem { message: "reply is too large" } }
+        fail Problem { message: "no answer" }
+    }
     let exit = std.sys.IoChild.wait(move child) ?? std.sys.Exit.Unknown
     if exit != .Code(0) {
-        let why = match exit { .Code(6) => "host name not found", .Code(7) => "connection refused", .Code(28) => "took too long", .Code(35) => "TLS handshake failed", .Code(60) => "certificate not trusted", .Code(127) => "HTTPS needs curl on the PATH", _ => "no answer" }
+        let why = match exit { .Code(6) => "host name not found", .Code(7) => "connection refused", .Code(28) => "took too long", .Code(35) => "TLS handshake failed", .Code(60) => "certificate not trusted", .Code(63) => "reply is too large", .Code(127) => "HTTPS needs curl on the PATH", _ => "no answer" }
         fail Problem { message: why }
     }
     let text = std.text.from_utf8_slice(out.view_of()) ?? fail Problem { message: "reply is not UTF-8" }

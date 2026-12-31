@@ -26,3 +26,35 @@ test "unknown dates and missing seasons do not establish a complete season" {
     assert !aired(r#"[{"seasonNumber":1}]"#, 1, 100)?
     assert aired(r#"[{"seasonNumber":1,"releaseDate":"1970-01-01"},{"seasonNumber":1,"monitored":false}]"#, 1, 100)?
 }
+
+test "chunk windows follow raw response slots across filtered rows" {
+    let rows: Vec<Candidate> = []
+    rows.push(Candidate { id: 1, slot: 0 })
+    rows.push(Candidate { id: 3, slot: 2 })
+    rows.push(Candidate { id: 51, slot: 50 })
+    let first = chunk_window(rows, 0, 50)
+    assert first.len() == 2 && first[0].id == 1 && first[1].id == 3
+    let second = chunk_window(rows, 50, 100)
+    assert second.len() == 1 && second[0].id == 51
+}
+
+test "adaptive chunks validate metadata and only learn aligned page-1 clamps" {
+    let later = LibraryPage { total: 500, records: 100, page: .Some(2), page_size: .Some(100) }
+    assert !adaptive_chunk(later, 500, 2, 250, 250).use
+    let ambiguous = LibraryPage { total: 350, records: 100, page: .Some(2) }
+    assert !adaptive_chunk(ambiguous, 350, 2, 250, 250).use
+    let wrong_page = LibraryPage { total: 500, records: 250, page: .Some(1), page_size: .Some(250) }
+    assert !adaptive_chunk(wrong_page, 500, 2, 250, 250).use
+    let wrong_total = LibraryPage { total: 499, records: 250, page: .Some(2), page_size: .Some(100) }
+    assert !adaptive_chunk(wrong_total, 500, 2, 250, 250).use
+    let aligned = LibraryPage { total: 500, records: 100, page: .Some(1), page_size: .Some(100) }
+    let fit = adaptive_chunk(aligned, 500, 1, 0, 250)
+    assert fit.use && fit.clamp && fit.size == 100 && fit.end == 100
+    let silent = LibraryPage { total: 500, records: 100, page: .Some(1) }
+    let fit2 = adaptive_chunk(silent, 500, 1, 0, 250)
+    assert fit2.use && fit2.clamp && fit2.size == 100 && fit2.end == 100
+    assert reply_too_large("reply is too large")
+    assert reply_too_large("reply from radarr is too large")
+    assert !reply_too_large("no answer from radarr")
+    assert !reply_too_large("HTTP 413")
+}

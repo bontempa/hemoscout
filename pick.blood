@@ -11,6 +11,8 @@ struct Candidate {
     date: str = ""
     available: bool = true
     cutoff_checked: bool = false
+    /// Zero-based position in the response, including rows filtered out by the caller.
+    slot: u64 = 0
 }
 
 struct TagRule {

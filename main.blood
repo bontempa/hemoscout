@@ -1,7 +1,7 @@
 /// Command line, service wiring and exit codes.
 namespace hemoscout
 
-const VERSION: str = "1.0.1"
+const VERSION: str = "1.0.2"
 const HELP: str = """
     hemoscout [--config FILE] [--state DIR] command
 

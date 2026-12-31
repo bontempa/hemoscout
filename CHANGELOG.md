@@ -1,5 +1,9 @@
 # Changes
 
+## 1.0.2
+
+Ordered backlog scans fetch more rows per request while preserving 50-row selection windows. History reads verify and collect rows in a single pass, and writes checksum the final database contents.
+
 ## 1.0.1
 
 - Refresh the dashboard and Activity with fewer verified store reads; queue issues arrive with the overview.

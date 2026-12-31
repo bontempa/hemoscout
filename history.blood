@@ -25,18 +25,136 @@ priv fn history_add(mut db: bsqlite.Database, section: str, app: str, payload: s
     let _ = db.exec_params("INSERT INTO records(section,app,payload) VALUES(?,?,?)", values.view_of())?
 }
 
+priv fn history_bad_row() -> Problem { Problem { message: "invalid history row" } }
+
+priv fn history_finish(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(e) => fail e,
+        .WrongOwner(still) => { bsqlite.internal.release_statement(move still); fail bsqlite.Error.Usage }
+    }
+}
+
+/// Hash validated TEXT bytes without copying them or allocating a decimal prefix.
+priv fn history_hash_bytes(mut hash: std.crypto.Sha256, mut prefix: std.bytes.Bytes, bytes: [u8]) {
+    prefix.clear()
+    prefix.push_u64(bytes.len)
+    prefix.push_byte(58)
+    hash.update(prefix.view_of())
+    hash.update(bytes)
+}
+
+priv fn history_digest(h: std.crypto.Sha256) -> str {
+    let raw: [u8; 32] = [0u8; 32]
+    h.finish_into(mut raw)
+    std.enc.hex_32(raw)
+}
+
+struct HistoryCollect {
+    section: str
+    app: str
+    history: bool
+    lines: bool
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    ring: Vec<str> = []
+    slot: u64 = 0
+}
+
+priv fn history_collector(section: str, app: str, history: bool) -> HistoryCollect {
+    let lines = !history && (section == "events" || section == "searches")
+    let out = std.bytes.Bytes.new()
+    if !history && !lines { out.push_byte(91) }
+    HistoryCollect { section: section.clone(), app: app.clone(), history, lines, out }
+}
+
+priv fn history_collect_match(c: HistoryCollect, section: [u8], app: [u8]) -> bool {
+    if !std.bytes.eq(section, c.section) { return false }
+    c.app.is_empty() || std.bytes.eq(app, c.app)
+}
+
+priv fn history_collect_add(mut c: HistoryCollect, payload: [u8]) {
+    if c.history {
+        let text = std.text.from_utf8_lossy(payload)
+        if c.ring.len() < 200 { c.ring.push(text); return }
+        c.ring[c.slot] = text
+        c.slot += 1
+        if c.slot >= 200 { c.slot = 0 }
+        return
+    }
+    if c.lines {
+        c.out.push_bytes(payload)
+        c.out.push_byte(10)
+        return
+    }
+    if c.count > 0 { c.out.push_byte(44) }
+    c.out.push_bytes(payload)
+    c.count += 1
+}
+
+priv fn history_collect_result(move c: HistoryCollect) -> str {
+    if c.history {
+        let result = "["
+        let n = c.ring.len()
+        let k: u64 = 0
+        while k < n {
+            if k > 0 { result.push(",") }
+            result.push(c.ring[(c.slot + n - 1 - k) % n].clone())
+            k += 1
+        }
+        result.push("]")
+        return result
+    }
+    if !c.lines { c.out.push_byte(93) }
+    c.out.into_str_lossy()
+}
+
+/// Verify every row in id order while optionally collecting matching payloads
+/// in the same scan. Reuses one statement and one prefix buffer.
+priv fn history_scan(mut db: bsqlite.Database, sql: str, mut hash: std.crypto.Sha256, mut prefix: std.bytes.Bytes, mut collects: Vec<HistoryCollect>) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let valid = true
+    let scanned: Result<bool, bsqlite.Error> = try {
+        while st.step(mut db)? == .Row {
+            let c0 = st.column(0)?
+            let c1 = st.column(1)?
+            let c2 = st.column(2)?
+            let .Text(sec_raw) = c0 else { valid = false; break }
+            let .Text(app_raw) = c1 else { valid = false; break }
+            let .Text(pay_raw) = c2 else { valid = false; break }
+            let section = sec_raw.view_of()
+            let app = app_raw.view_of()
+            let payload = pay_raw.view_of()
+            if !std.bytes.is_valid_utf8(section) || !std.bytes.is_valid_utf8(app) || !std.bytes.is_valid_utf8(payload) {
+                valid = false
+                break
+            }
+            history_hash_bytes(mut hash, mut prefix, section)
+            history_hash_bytes(mut hash, mut prefix, app)
+            history_hash_bytes(mut hash, mut prefix, payload)
+            for i in 0..collects.len() {
+                if history_collect_match(collects[i], section, app) {
+                    history_collect_add(mut collects[i], payload)
+                }
+            }
+        }
+        true
+    }
+    history_finish(move st, mut db)?
+    match scanned {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+    if !valid { fail history_bad_row() }
+}
+
 /// A source stamp alone cannot detect a missing or damaged table. Include
 /// length-framed cells in display order, including the app filter keys.
 priv fn history_checksum(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
     let hash = std.crypto.Sha256.new()
-    let rows = db.query("SELECT section,app,payload FROM records ORDER BY id")?
-    for i in 0..rows.len() {
-        for col in 0..3 {
-            let text = history_cell(rows, i, col)?
-            hash.update(std.bytes.of_str("${text.len()}:"))
-            hash.update(std.bytes.of_str(text))
-        }
-    }
+    let prefix = std.bytes.Bytes.with_capacity(24)
+    let collects: Vec<HistoryCollect> = []
+    history_scan(mut db, "SELECT section,app,payload FROM records ORDER BY id", mut hash, mut prefix, mut collects)?
     std.enc.hex_32(hash.finish())
 }
 
@@ -66,6 +184,43 @@ struct Sources {
 priv fn source_stamp(source: Option<str>) -> str {
     if source is .Some(text) { return ":${digest(text)}" }
     ":-"
+}
+
+priv fn history_source_bytes(dir: str, name: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let path = "$dir/$name"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .None }
+            fail Problem { message: "cannot open $name" }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 33554432)?
+    if bytes.view_of().len == 0 && name.ends_with(".json") { fail Problem { message: "empty $name" } }
+    if !std.bytes.is_valid_utf8(bytes.view_of()) { fail Problem { message: "invalid UTF-8 in $name" } }
+    .Some(bytes)
+}
+
+/// Verify the frozen legacy bytes and return its source-stamp component
+/// without copying them through an owned string.
+priv fn history_source_stamp(dir: str, name: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let source = history_source_bytes(dir, name)?
+    if source is .Some(bytes) {
+        let raw = bytes.view_of()
+        if raw.len == 0 { return ":" }
+        let value = std.crypto.sha256(raw)
+        return ":${std.enc.hex_32(value)}"
+    }
+    ":-"
+}
+
+priv fn legacy_stamp(dir: str) -> str needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let stamp = "v1"
+    stamp.push(history_source_stamp(dir, "events.jsonl")?)
+    stamp.push(history_source_stamp(dir, "searches.jsonl")?)
+    stamp.push(history_source_stamp(dir, "review.json")?)
+    stamp.push(history_source_stamp(dir, "tidy-queue.json")?)
+    stamp
 }
 
 priv fn legacy(dir: str) -> Sources needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
@@ -111,11 +266,15 @@ priv fn insert_rows(mut db: bsqlite.Database, section: str, data: str) needs { s
     }
 }
 
-priv fn seal(mut db: bsqlite.Database, marker: str) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("$marker:${history_checksum(mut db)?}")]
+priv fn seal_digest(mut db: bsqlite.Database, marker: str, checksum: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("$marker:$checksum")]
     let _ = db.exec("DELETE FROM snapshot")?
     let _ = db.exec_params("INSERT INTO snapshot VALUES(?)", params.view_of())?
     let _ = db.exec("COMMIT")?
+}
+
+priv fn seal(mut db: bsqlite.Database, marker: str) needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+    seal_digest(mut db, marker, history_checksum(mut db)?)?
 }
 
 priv fn store_key() -> std.crypto.SipKey needs { std.sys.Random } fails { Problem } {
@@ -171,29 +330,13 @@ struct StoreOp {
     reviews: Option<str> = .None
 }
 
-priv fn payloads(mut db: bsqlite.Database, op: StoreOp) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
-    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(op.section), bsqlite.OwnedVal.text(op.app)]
-    let order = if op.history { "DESC LIMIT 200" } else { "ASC" }
-    let rows = db.query_params("SELECT payload FROM records WHERE section=?1 AND (?2='' OR app=?2) ORDER BY id $order", values.view_of())?
-    let lines = !op.history && (op.section == "events" || op.section == "searches")
-    let result = if lines { "" } else { "[" }
-    for i in 0..rows.len() {
-        if !lines && i > 0 { result.push(",") }
-        result.push(history_cell(rows, i, 0)?)
-        if lines { result.push("\n") }
-    }
-    if !lines { result.push("]") }
-    result
-}
-
-priv fn section_result(mut db: bsqlite.Database, op: StoreOp) -> str needs { std.sys.Fs } fails { Problem, bsqlite.Error } {
+priv fn section_result(op: StoreOp, move result: str, retries: Option<str>) -> str fails { Problem } {
     let bad = Problem { message: "invalid history database or migration marker" }
-    let result = payloads(mut db, op)?
     if op.section == "queue" {
         let rows = std.json.decode<Vec<TidyState>>(result) ?? fail bad
         if rows.len() != 1 || rows[0].job != "queue" { fail bad }
         let state = rows[0].clone()
-        state.marks = std.json.decode<Vec<TidyMark>>(payloads(mut db, StoreOp { section: "retries" })?) ?? fail bad
+        state.marks = std.json.decode<Vec<TidyMark>>(retries ?? "[]") ?? fail bad
         return std.json.encode(state)
     }
     result
@@ -211,13 +354,20 @@ priv fn store_tx_many(dir: str, op: StoreOp, more: Vec<StoreOp>) -> Vec<str> nee
     history_private("$dir/store.version", false)?
     let bad = Problem { message: "invalid history database or migration marker" }
     let marker = history_source(dir, "store.version")? ?? fail bad
-    if !marker.starts_with("${legacy(dir)?.stamp}:") { fail Problem { message: "legacy history changed after migration; stop old writers and reconcile" } }
+    if !marker.starts_with("${legacy_stamp(dir)?}:") { fail Problem { message: "legacy history changed after migration; stop old writers and reconcile" } }
     let db = bsqlite.Database.open_rw_with_key(path, store_key()?)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
     let prior = db.query("SELECT stamp FROM snapshot")?
-    if prior.len() != 1 || history_cell(prior, 0, 0)? != "$marker:${history_checksum(mut db)?}" { fail bad }
+    if prior.len() != 1 { fail bad }
+    let stamp = history_cell(prior, 0, 0)?
+    let hash = std.crypto.Sha256.new()
+    let prefix = std.bytes.Bytes.with_capacity(24)
+    let full = "SELECT section,app,payload FROM records ORDER BY id"
     if op.write {
+        let empty: Vec<HistoryCollect> = []
+        history_scan(mut db, full, mut hash, mut prefix, mut empty)?
+        if stamp != "$marker:${history_digest(hash)}" { fail bad }
         if !more.is_empty() { fail Problem { message: "cannot bundle sections into a write transaction" } }
         if !op.append {
             let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(op.section)]
@@ -229,12 +379,49 @@ priv fn store_tx_many(dir: str, op: StoreOp, more: Vec<StoreOp>) -> Vec<str> nee
             let _ = db.exec("DELETE FROM records WHERE section='reviews'")?
             insert_rows(mut db, "reviews", rows)?
         }
+        // Re-hash the actual final rows: external SQLite triggers may prune or
+        // rewrite rows during INSERT/DELETE, so a prefix-only digest is unsafe.
         seal(mut db, marker)?
         return []
     }
+    // Every transaction still verifies the frozen legacy bytes; sharing the
+    // verified row scan with the requested payloads avoids scanning twice.
+    let collectors: Vec<HistoryCollect> = []
+    let main_at: Vec<u64> = []
+    let retry_at: Vec<u64> = []
+    main_at.push(collectors.len())
+    collectors.push(history_collector(op.section, op.app, op.history))
+    if op.section == "queue" {
+        retry_at.push(collectors.len())
+        collectors.push(history_collector("retries", "", false))
+    } else {
+        retry_at.push(0)
+    }
+    for extra in more {
+        main_at.push(collectors.len())
+        collectors.push(history_collector(extra.section, extra.app, extra.history))
+        if extra.section == "queue" {
+            retry_at.push(collectors.len())
+            collectors.push(history_collector("retries", "", false))
+        } else {
+            retry_at.push(0)
+        }
+    }
+    history_scan(mut db, full, mut hash, mut prefix, mut collectors)?
+    if stamp != "$marker:${history_digest(hash)}" { fail bad }
+    let outputs: Vec<str> = []
+    for c in move collectors { outputs.push(history_collect_result(move c)) }
+    let owners: Vec<StoreOp> = [op.clone()]
+    for extra in more { owners.push(extra.clone()) }
     let results: Vec<str> = []
-    results.push(section_result(mut db, op)?)
-    for extra in more { results.push(section_result(mut db, extra)?) }
+    let q: u64 = 0
+    while q < main_at.len() {
+        let owner = owners[q].clone()
+        let payload = outputs[main_at[q]].clone()
+        let retries: Option<str> = if owner.section == "queue" { .Some(outputs[retry_at[q]].clone()) } else { .None }
+        results.push(section_result(owner, move payload, retries)?)
+        q += 1
+    }
     let _ = db.exec("COMMIT")?
     results
 }

@@ -3,15 +3,25 @@ namespace hemoscout
 
 struct LibraryPage {
     total: u64 = 0
+    records: u64 = 0
+    page: Option<u64> = .None
+    page_size: Option<u64> = .None
     items: Vec<Candidate> = []
 }
 
-priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) -> Vec<Candidate> fails { std.json.Bad } {
+struct LibraryRows {
+    items: Vec<Candidate> = []
+    records: u64 = 0
+}
+
+priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) -> LibraryRows fails { std.json.Bad } {
     let items: Vec<Candidate> = []
     let media = mode == "lidarr" || mode == "readarr"
+    let records: u64 = 0
     while rows.next_elem()? is .Some(entry) {
         let row = entry
-        let c = Candidate { id: 0 }
+        let c = Candidate { id: 0, slot: records }
+        records += 1
         let monitored = mode == "wanted" || mode == "tv" || media
         let file = false
         let available = false
@@ -68,7 +78,7 @@ priv fn library_rows(mut rows: std.json.Cursor, mode: str, series: Candidate) ->
         else if !title.is_empty() { c.label = "$title S${season}E$number ${c.label}" }
         items.push(c)
     }
-    items
+    LibraryRows { items, records }
 }
 
 priv fn library_page(text: str, mode: str, series: Candidate) -> LibraryPage fails { std.json.Bad } {
@@ -77,10 +87,16 @@ priv fn library_page(text: str, mode: str, series: Candidate) -> LibraryPage fai
     let page = LibraryPage {}
     if mode == "wanted" || mode == "tv" || mode == "lidarr" || mode == "readarr" {
         page.total = root.field("totalRecords")?.as_u64()?
+        if (root.opt_field("page") ?? .None) is .Some(v) { page.page = .Some(v.as_u64()?) }
+        if (root.opt_field("pageSize") ?? .None) is .Some(v) { page.page_size = .Some(v.as_u64()?) }
         let rows = root.field("records")?
-        page.items = library_rows(mut rows, mode, series)?
+        let parsed = library_rows(mut rows, mode, series)?
+        page.records = parsed.records
+        page.items = parsed.items
     } else {
-        page.items = library_rows(mut root, mode, series)?
+        let parsed = library_rows(mut root, mode, series)?
+        page.records = parsed.records
+        page.items = parsed.items
         page.total = page.items.len()
     }
     page

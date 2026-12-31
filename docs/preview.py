@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '1.0.1'
+VERSION = '1.0.2'
 TITLES = ['A Map of Hollow Comets', 'Kilnlight Harbour · S02E07', 'Postcards from Eridane',
           'Ferry to Copper Nine · S01E03', 'The Thirteenth Sundial', 'Meadow Circuit · S03E11',
           'Orbits of the Lemon Sea', 'Blackbird Tram · S02E02', 'Antenna for a Paper Town',

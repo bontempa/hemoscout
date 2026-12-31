@@ -322,7 +322,10 @@ priv fn fetch_items(a: App, key: str, path: str, mode: str, series: Candidate) -
     library_page(text, mode, series) ?? fail Problem { message: "invalid $mode reply" }
 }
 
-priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+const WANTED_WINDOW: u64 = 50
+const WANTED_CHUNK_MAX: u64 = 250
+
+priv fn wanted_page_sized(a: App, key: str, kind: str, page: u64, size: u64) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
     let mode = match a.kind { "sonarr" | "whisparr" => "tv", "lidarr" | "readarr" => a.kind.clone(), _ => "wanted" }
     let sort = match mode {
         "tv" => "includeSeries=true&sortKey=episodes.airDateUtc",
@@ -330,8 +333,68 @@ priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs
         "readarr" => "includeAuthor=true&sortKey=books.title",
         _ => "sortKey=movieMetadata.sortTitle"
     }
-    let path = "/wanted/$kind?page=$page&pageSize=50&monitored=true&sortDirection=ascending&$sort"
+    let path = "/wanted/$kind?page=$page&pageSize=$size&monitored=true&sortDirection=ascending&$sort"
     fetch_items(a, key, path, mode, Candidate { id: 0 })?
+}
+
+priv fn wanted_page(a: App, key: str, kind: str, page: u64) -> LibraryPage needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Problem } {
+    wanted_page_sized(a, key, kind, page, WANTED_WINDOW)?
+}
+
+priv fn chunk_window(rows: Vec<Candidate>, from: u64, to: u64) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    for row in rows {
+        if row.slot >= from && row.slot < to { out.push(row.clone()) }
+    }
+    out
+}
+
+struct ChunkFit {
+    use: bool = false
+    clamp: bool = false
+    size: u64 = 0
+    end: u64 = 0
+}
+
+/// Only trust a larger reply when its metadata and raw count describe the requested slice.
+/// A smaller page size is an aligned clamp only on physical page 1, where the offset is zero.
+priv fn adaptive_chunk(part: LibraryPage, total: u64, phys_page: u64, phys_at: u64, chunk_size: u64) -> ChunkFit {
+    let out = ChunkFit {}
+    if part.total != total { return out }
+    if part.page is .Some(p) { if p != phys_page { return out } }
+    if part.records == 0 || part.records > chunk_size { return out }
+    let reported: u64 = 0
+    let has_size = false
+    if part.page_size is .Some(n) { has_size = true; reported = n }
+    // A silently clamped page can have exactly as many rows as the expected
+    // tail but begin at a different offset. Require its physical stride.
+    if phys_page > 1 && !has_size { return out }
+    if has_size && (reported == 0 || reported > chunk_size) { return out }
+    if has_size && reported < chunk_size {
+        if phys_page != 1 { return out }
+        let expect = std.num.min(reported, total)
+        if part.records != expect { return out }
+        if part.records >= total {
+            return ChunkFit { use: true, clamp: false, size: chunk_size, end: phys_at + part.records }
+        }
+        let complete = part.records / WANTED_WINDOW * WANTED_WINDOW
+        if complete <= WANTED_WINDOW { return out }
+        return ChunkFit { use: true, clamp: true, size: complete, end: complete }
+    }
+    let expect = std.num.min(chunk_size, total - phys_at)
+    if part.records == expect {
+        return ChunkFit { use: true, clamp: false, size: chunk_size, end: phys_at + part.records }
+    }
+    if phys_page == 1 && part.records < chunk_size && part.records < total {
+        let complete = part.records / WANTED_WINDOW * WANTED_WINDOW
+        if complete <= WANTED_WINDOW { return out }
+        return ChunkFit { use: true, clamp: true, size: complete, end: complete }
+    }
+    out
+}
+
+priv fn reply_too_large(message: str) -> bool {
+    message == "reply is too large" || (message.starts_with("reply from ") && message.ends_with(" is too large"))
 }
 
 priv fn exhausted(b: Budget) -> bool { b.sent >= b.pass.batch || (b.pass.cap > 0 && b.hour >= b.pass.cap) }
@@ -345,11 +408,54 @@ priv fn wanted_pass(mut c: Cycle, a: App, key: str, p: Pass, kind: str, mut rng:
     let pages = page_order(first.total, a.random, mut rng)
     let read: u64 = 1
     let seen: u64 = 0
+    let want = pages.len() * WANTED_WINDOW
+    let chunk_size: u64 = if want < WANTED_CHUNK_MAX { want } else { WANTED_CHUNK_MAX }
+    let chunk_items: Vec<Candidate> = []
+    let chunk_at: u64 = 0
+    let chunk_end: u64 = 0
+    let chunk_ok = false
+    let chunk_adaptive = !a.random && pages.len() > 2
     for page in pages {
         if seen >= 500 || (read >= 10 && page != 1) { break }
-        let items = if page == 1 { first.items.clone() } else {
+        let items: Vec<Candidate> = []
+        if page == 1 {
+            items = first.items.clone()
+        } else {
             read += 1
-            wanted_page(a, key, kind, page)?.items
+            let start = (page - 1) * WANTED_WINDOW
+            let have = chunk_ok && start >= chunk_at && start < chunk_end
+            if !have && chunk_adaptive {
+                chunk_ok = false
+                let phys_page = start / chunk_size + 1
+                let phys_at = (phys_page - 1) * chunk_size
+                match try wanted_page_sized(a, key, kind, phys_page, chunk_size) {
+                    .Ok(part) => {
+                        let fit = adaptive_chunk(part, first.total, phys_page, phys_at, chunk_size)
+                        if fit.use {
+                            chunk_size = fit.size
+                            chunk_items = part.items
+                            chunk_at = phys_at
+                            chunk_end = fit.end
+                            chunk_ok = true
+                        } else {
+                            // Offset or bounds are uncertain after a later clamp: use exact 50-row pages.
+                            chunk_adaptive = false
+                        }
+                    }
+                    .Err(e) => {
+                        if e.code == 400 || e.code == 422 || reply_too_large(e.message.clone()) {
+                            chunk_adaptive = false
+                        } else { fail e }
+                    }
+                }
+            }
+            if chunk_ok && start >= chunk_at && start < chunk_end {
+                let from = start - chunk_at
+                let stop = std.num.min(from + WANTED_WINDOW, chunk_end - chunk_at)
+                items = chunk_window(chunk_items, from, stop)
+            } else {
+                items = wanted_page(a, key, kind, page)?.items
+            }
         }
         if kind == "cutoff" && a.kind == "radarr" && page != 1 { note_cutoff(mut c, items, page) }
         if a.random { rng.shuffle(mut items) }
