@@ -25,7 +25,8 @@ def page():
         source = (ROOT / (file + '.blood')).read_text()
         return source.split('const ' + name + ': str = r##"', 1)[1].split('"##', 1)[0]
     return (part('page', 'SHELL') + part('hemocore/ui', 'STYLE') + part('hemocore/ui', 'SCRIPT')
-            + part('style', 'STYLE') + part('page', 'CONTENT') + part('script', 'SCRIPT'))
+            + part('style', 'STYLE') + part('page', 'CONTENT') + part('client_wasm', 'CLIENT_WASM')
+            + part('script', 'SCRIPT'))
 
 
 def settings():
@@ -137,7 +138,8 @@ class Preview(BaseHTTPRequestHandler):
         self.send_header('Content-Type', 'text/html; charset=utf-8' if html else 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Content-Security-Policy', "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'none'")
+        wasm = " 'wasm-unsafe-eval'" if html else ''
+        self.send_header('Content-Security-Policy', f"default-src 'none'; script-src 'unsafe-inline'{wasm}; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
 

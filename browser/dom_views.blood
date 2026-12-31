@@ -1,0 +1,99 @@
+namespace scout_client
+
+@derive(std.Json)
+struct ChartLabel { iso: str = "", day: u64 = 0, names: Vec<str> = [], counts: Vec<str> = [] }
+@derive(std.Json)
+struct ChartCaption { title: str, day: u64 }
+
+fn chart_captions(v: std.json.Value) -> Vec<ChartCaption> {
+    let labels: Vec<ChartLabel> = std.json.decode_bytes(std.json.encode(get(v,"columns"))) ?? []
+    let result: Vec<ChartCaption> = []
+    for label in labels {
+        let title = "${label.iso[0..std.num.min(10,label.iso.len())]} · "
+        for i in 0..label.names.len() {
+            if i != 0 { title.push(", ") }
+            let formatted = if i < label.counts.len() { label.counts[i].clone() } else { "NaN" }
+            title.push("${label.names[i]}: $formatted")
+        }
+        result.push(ChartCaption { title, day: label.day })
+    }
+    result
+}
+
+@derive(std.Json)
+struct RankRow { group: str = "", order: u64 = 0 }
+@derive(std.Json)
+struct RankPosition { index: u64, rank: u64 }
+@derive(std.Json)
+struct RankGroup { end: u64, rows: Vec<RankPosition> }
+
+fn rank_groups(v: std.json.Value) -> Vec<RankGroup> {
+    let input: Vec<RankRow> = std.json.decode_bytes(std.json.encode(get(v,"rows"))) ?? []
+    let groups: Vec<RankGroup> = []
+    let i: u64 = 0
+    while i < input.len() {
+        let key = input[i].group.clone()
+        if key == "" { i += 1; continue }
+        let first = i
+        while i < input.len() && input[i].group == key { i += 1 }
+        if i - first <= 1 { continue }
+        let rows: Vec<u64> = []
+        for j in first..i { rows.push(j) }
+        rows.sort_by(|a,b| input[a].order.cmp(input[b].order))
+        let start = std.num.parse_u64(key) ?? continue
+        let positions: Vec<RankPosition> = []
+        for j in 0..rows.len() { positions.push(RankPosition { index: rows[j], rank: start + j }) }
+        groups.push(RankGroup { end: i, rows: positions })
+    }
+    groups
+}
+
+@derive(std.Json)
+struct DashboardApp { name: str = "", editable: bool = false }
+@derive(std.Json)
+struct DashboardCard { config: Option<u64>, edit: bool, managed: bool }
+
+fn dashboard_cards(v: std.json.Value) -> Vec<DashboardCard> {
+    let cards: Vec<str> = std.json.decode_bytes(std.json.encode(get(v,"cards"))) ?? []
+    let apps: Vec<DashboardApp> = std.json.decode_bytes(std.json.encode(get(v,"apps"))) ?? []
+    let result: Vec<DashboardCard> = []
+    for name in cards {
+        let config: Option<u64> = .None
+        let edit = false
+        for i in 0..apps.len() {
+            if name != apps[i].name { continue }
+            config = .Some(i)
+            edit = apps[i].editable
+            break
+        }
+        result.push(DashboardCard { config, edit, managed: !edit })
+    }
+    result
+}
+
+@derive(std.Json)
+struct QueueLayout { open: Vec<bool>, focus: Option<u64>, restore: bool }
+
+fn queue_layout(v: std.json.Value) -> QueueLayout {
+    let keys: Vec<str> = std.json.decode_bytes(std.json.encode(get(v,"keys"))) ?? []
+    let opened_keys: Vec<str> = std.json.decode_bytes(std.json.encode(get(v,"opened"))) ?? []
+    let opened: Set<str> = Set.new()
+    while (try opened_keys.pop()).ok() is .Some(key) { opened.insert(move key) }
+    let active = get(v,"active").as_str()
+    let focus: Option<u64> = .None
+    let open: Vec<bool> = []
+    for i in 0..keys.len() {
+        open.push(opened.contains(keys[i]))
+        if active is .Some(key) { if focus is .None && key == keys[i] { focus = .Some(i) } }
+    }
+    QueueLayout { open, focus, restore: active.is_some() }
+}
+
+fn activity_params(v: std.json.Value) -> Vec<Choice> {
+    let p: Vec<Choice> = std.json.decode_bytes(std.json.encode(get(v,"params"))) ?? []
+    let cursor: Cursor = std.json.decode_bytes(std.json.encode(get(v,"cursor"))) ?? Cursor {}
+    if cursor.before != 0 { p.push(Choice { key: "before", label: "${cursor.before}" }) }
+    if cursor.skip != 0 { p.push(Choice { key: "skip", label: "${cursor.skip}" }) }
+    if cursor.limit != 0 { p.push(Choice { key: "limit", label: "${cursor.limit}" }) }
+    p
+}

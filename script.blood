@@ -26,6 +26,25 @@ const views=Hemo.nav($('#views'),[
   {id:'review',title:'Needs you'},{id:'settings',title:'Settings'}
 ]);
 $('#skip').onclick=e=>{e.preventDefault();$('main').focus()};
+function createReducer(bytes){
+  const codec=new TextEncoder(),decoder=new TextDecoder();
+  let output;
+  const wasm=new WebAssembly.Instance(new WebAssembly.Module(bytes),{env:{scout_output(ptr,len){
+    output=decoder.decode(new Uint8Array(wasm.memory.buffer,ptr,len));
+  }}}).exports;
+  wasm.__wasm_call_ctors?.();
+  return (op,args={})=>{
+    const input=codec.encode(JSON.stringify({...args,op}));
+    const ptr=wasm.blood_alloc(input.length,16)>>>0;
+    if(!ptr)throw Error('Cannot allocate Scout client input');
+    new Uint8Array(wasm.memory.buffer,ptr,input.length).set(input);
+    output=undefined;
+    wasm.scout_reduce(ptr,input.length);
+    wasm.blood_free(ptr,input.length);
+    if(output===undefined)throw Error('No Scout client response');
+    return JSON.parse(output);
+  };
+}
 let online=false,tab='overview',run=false,serial=0,paging=0,lastPage=null,lastData=null;
 let session={},settings=null;
 const auth=$('#auth'),dialog=$('dialog'),editor=$('#editor'),fields=$('#fields'),commands=$('#commands');
@@ -217,12 +236,20 @@ function limits(parent,a){
   field(paths,'library_root','Library directory',a.library_root,'Read-only path in hemoscout for audio checks.','text','Off');
   field(paths,'arr_root','App directory',a.arr_root,'Same library as seen by the app.','text','Same path');
 }
+function editorPlan(inputs,mode,allowed,validate=()=>false,mismatch=()=>false){
+  return reduce('editor-submit',{mode,submit:mode==='save',allowed,controls:inputs.map(input=>({
+    name:input.name,kind:input.type,disabled:!!input.closest('[hidden]'),checked:!!input.checked,
+    valid:!validate(input)||input.validity.valid,mismatch:mismatch(input)
+  }))});
+}
 function appBody(inputs){
+  inputs=Array.from(inputs);
   const body={};
-  for(const input of inputs){
-    if(!input.name||input.type==='radio'||input.closest('[hidden]'))continue;
+  for(const {index,checked} of editorPlan(inputs,'save').inputs){
+    const input=inputs[index];
+    if(input.type==='radio')continue; // The public live switch is serialized as one boolean below.
     const value=input.value.trim();
-    if(input.type==='checkbox')body[input.name]=input.checked;
+    if(checked)body[input.name]=input.checked;
     else if(input.name.endsWith('_tags'))body[input.name]=value.split(/[\s,]+/).filter(Boolean);
     else if(input.type==='number')body[input.name]=Number(value||input.placeholder);
     else if(value||['hours','library_root','arr_root'].includes(input.name))body[input.name]=value;
@@ -248,15 +275,24 @@ function appEditor(a={}){
   function update(){
     const kind=type.value;
     url.placeholder='http://'+kind+':'+({radarr:7878,sonarr:8989,lidarr:8686,readarr:8787,whisparr:6969,whisparr3:6969})[kind];
-    const why=url.value.trim().replace(/\/$/,'')!==a.url?'address':kind!==a.type?'type':(a.verify_tls??true)&&!tls.checked?'TLS protection':'';
+    const why=reduce('app-key-reason',{address_equal:url.value.trim().replace(/\/$/,'')===a.url,
+      type_equal:kind===a.type,tls_downgrade:(a.verify_tls??true)&&!tls.checked});
     key.required=!a.has_key||!!why;
     key.placeholder=!a.has_key?'Paste API key…':why?'Re-enter key after changing '+why:'Keep saved key';
     text(hint,live.checked?'Live runs can start downloads. Search limits still apply.':'See matches in Activity without sending searches.');
-    for(const el of all('[data-for]'))el.hidden=el.dataset.for==='group'?['radarr','whisparr3'].includes(kind):!['radarr','sonarr'].includes(kind);
+    const rows=all('[data-for]');
+    const {show}=reduce('editor-fields',{selector:kind,rows:[...rows].map(el=>el.dataset.for==='group'?
+      'sonarr lidarr readarr whisparr':'radarr sonarr')});
+    [...rows].forEach((el,i)=>{el.hidden=!show[i]});
   }
   url.oninput=type.onchange=tls.onchange=preview.onchange=live.onchange=update;update();
+  function validateConnection(mode){
+    const controls=[url,key],plan=editorPlan(controls,mode,'url key',()=>true);
+    if(plan.action==='invalid'){controls[plan.index].reportValidity();return false}
+    return plan.action===mode;
+  }
   button(commands,'Test connection',()=>{
-    if(!url.reportValidity()||!key.reportValidity())return;
+    if(!validateConnection('test'))return;
     const body={type:type.value,url:url.value.trim(),verify_tls:tls.checked};
     if(key.value.trim())body.key=key.value.trim();else body.name=a.name;
     test('test',body);
@@ -264,7 +300,7 @@ function appEditor(a={}){
   button(commands,'Save app',null,'hc-primary');
   if(a.name)remove('apps/'+a.name,'Delete '+a.name+'?','This stops its scheduled searches and removes it from hemoscout.');
   editor.onsubmit=e=>{
-    e.preventDefault();if(!url.reportValidity()||!key.reportValidity())return;
+    e.preventDefault();if(!validateConnection('save'))return;
     const body=appBody(editor.elements);body.live=live.checked;
     if(!a.name&&settings.apps.some(x=>x.name===body.name)){feedback('That name is in use. Choose another.',true);name.focus();return}
     send('apps',body);
@@ -299,8 +335,10 @@ function passwordEditor(){
   const repeat=field(fields,'repeat','Confirm password','','Other sessions will be signed out.','password');repeat.required=true;repeat.autocomplete='new-password';
   button(commands,'Change password',null,'hc-primary');
   editor.onsubmit=e=>{
-    e.preventDefault();if(next.value!==repeat.value){feedback('Passwords do not match.',true);repeat.focus();return}
-    send('password',{old:old.value,new:next.value});
+    e.preventDefault();
+    const plan=editorPlan([old,next,repeat],'save',undefined,undefined,input=>input===repeat&&next.value!==repeat.value);
+    if(plan.action==='mismatch'){feedback('Passwords do not match.',true);repeat.focus();return}
+    if(plan.action==='save')send('password',{old:old.value,new:next.value});
   };show();
 }
 async function widget(action){
@@ -364,7 +402,7 @@ async function act(app,verb){
   try{await api('api/apps/'+app.app+'/'+verb,{});await refresh();setTimeout(()=>{if(online)refresh()},1100)}
   catch(e){if(online)text($('#notice'),e.message)}finally{run=false}
 }
-function card(a,i,data){
+function card(a,i,data,projection,apps){
   const parent=$('#cards');let node=parent.children[i];
   if(!node){node=$('#card').content.firstElementChild.cloneNode(true);parent.append(node)}
   const set=(s,v)=>text(node.querySelector(s),v);
@@ -380,8 +418,8 @@ function card(a,i,data){
   set('.times span:first-child b',a.checked?when(a.checked):'Never');
   set('.times span:last-child b',a.paused?'Paused':a.next>data.now?when(a.next):'Due');
   const [start,pause,edit]=node.querySelectorAll('button');
-  const config=settings?.apps.find(x=>x.name===a.app);
-  edit.hidden=!settings?.editable||config?.managed!=='page';edit.onclick=()=>appEditor(config);
+  const config=apps[projection.config];
+  edit.hidden=!projection.edit;edit.onclick=()=>appEditor(config);
   edit.setAttribute('aria-label','Edit '+a.app);
   set('.guidance',a.live?'':edit.hidden?'Preview only. Set live = yes in the settings file to send searches.':'Review matches in Activity. To go live, choose Edit → Send searches.');
   text(start,data.running?.what==='run'&&data.running.app===a.app?'Running…':a.live?'Run now':'Run preview');text(pause,a.paused?'Resume':'Pause');
@@ -394,7 +432,17 @@ function ranking(box,rows,byType){
   const score=x=>(x.verified||0)/(base(x)||1);
   add(box,'h3',byType?'By search type · per search':'By indexer · per grab');
   if(!rows.length)add(box,'p',byType?'No live search attempts recorded.':'No matched grabs yet.');
-  [...rows].sort((a,b)=>score(b)-score(a)||b.imports/base(b)-a.imports/base(a)||base(b)-base(a)||a.name.localeCompare(b.name)).forEach((x,i)=>{
+  const compare=(a,b)=>score(b)-score(a)||b.imports/base(b)-a.imports/base(a)||base(b)-base(a);
+  const ordered=[...rows].sort(compare),locale=[];
+  ordered.map((row,i)=>[row.name,i]).sort((a,b)=>a[0].localeCompare(b[0])).forEach(([,i],rank)=>{locale[i]=rank});
+  let group=1;
+  const ties=reduce('rank-groups',{rows:ordered.map((row,i)=>{
+    if(i&&compare(ordered[i-1],row))group=i+1;
+    return {group:String(group),order:locale[i]};
+  })});
+  const ranked=ordered.slice();
+  for(const tie of ties)for(const {index,rank} of tie.rows)ranked[rank-1]=ordered[index];
+  ranked.forEach((x,i)=>{
     const row=add(box,'div',null,'rank'),d=base(x);
     add(row,'b',`${i+1}. ${x.name} · ${num(d)} ${byType?'searches':'grabs'}`);
     const stages=byType?[['grabs',x.grabs]]:[];
@@ -441,7 +489,9 @@ function summary(d,decisions){
   const queueLink=$('#queue-link');queueLink.hidden=!decisions;
   text(queueLink,decisions===1?'1 download needs a decision':num(decisions)+' downloads need a decision');
   text($('#asof'),'Updated '+clock.format(d.now*1000));
-  d.apps.forEach((a,i)=>card(a,i,d));while($('#cards').childElementCount>d.apps.length)$('#cards').lastChild.remove();
+  const configs=settings?.apps??[], cards=reduce('dashboard-cards',{cards:d.apps.map(a=>a.app),
+    apps:configs.map(a=>({name:a.name,editable:!!settings.editable&&a.managed==='page'}))});
+  d.apps.forEach((a,i)=>card(a,i,d,cards[i],configs));while($('#cards').childElementCount>d.apps.length)$('#cards').lastChild.remove();
   const names=d.apps.map(a=>a.app);options($('#app'),names,true);options($('#which'),names,false);
   $('#jobs').hidden=!d.tidy.length;
   stable($('#tidy'),d.tidy,f=>{for(const j of d.tidy){
@@ -451,19 +501,22 @@ function summary(d,decisions){
   stable($('#chart'),d.days,f=>{
     const groups=[...new Set(d.days.map(x=>x.day))].map(day=>d.days.filter(x=>x.day===day));
     const totals=groups.map(g=>g.reduce((n,x)=>n+x.searched,0)),max=Math.max(1,...totals);
+    const captions=reduce('chart-captions',{columns:groups.map(g=>{
+      const stamp=new Date(g[0].day*1000);
+      return {iso:stamp.toISOString(),day:stamp.getUTCDate(),names:g.map(x=>x.app),counts:g.map(x=>num(x.searched))};
+    })});
     groups.forEach((g,k)=>{
-      const n=add(f,'div',null,'column'),day=new Date(g[0].day*1000);
-      n.title=day.toISOString().slice(0,10)+' · '+g.map(x=>x.app+': '+num(x.searched)).join(', ');
+      const n=add(f,'div',null,'column');n.title=captions[k].title;
       add(n,'b',num(totals[k]));g.forEach((x,i)=>{if(x.searched){let bar=add(n,'i');bar.style.background=colour(i);bar.style.height=85*x.searched/max+'px'}});
-      add(n,'span',day.getUTCDate());
+      add(n,'span',captions[k].day);
     });
   });
   stable($('#legend'),d.days,f=>names.forEach((name,i)=>{
     const total=d.days.filter(x=>x.app===name).reduce((n,x)=>n+x.searched,0);
     const key=add(f,'span',name,'hc-dot key');key.style.setProperty('--tone',colour(i));add(key,'b',num(total));
   }));
-  stable($('#limits'),[settings,d.apps.map(a=>[a.app,a.live,a.every_minutes,a.limits])],f=>{for(const a of d.apps){
-    const box=add(f,'article',null,'hc-card'),headRow=add(box,'div',null,'row'),config=settings?.apps.find(x=>x.name===a.app);
+  stable($('#limits'),[settings,d.apps.map(a=>[a.app,a.live,a.every_minutes,a.limits])],f=>{for(const [i,a] of d.apps.entries()){
+    const box=add(f,'article',null,'hc-card'),headRow=add(box,'div',null,'row'),config=configs[cards[i].config];
     add(headRow,'h2',a.app);add(headRow,'span',a.live?'Live':'Preview only',a.live?'hc-badge hc-ok':'hc-badge hc-warn');
     add(box,'p',(kinds[a.kind]||a.kind)+' · Every '+num(a.every_minutes)+' min');
     if(config)add(box,'p',config.url);
@@ -472,7 +525,7 @@ function summary(d,decisions){
       const row=add(box,'div',null,'limit');add(row,'b',kind);if(!p.on){add(row,'span','Off');continue}
       for(const v of [num(p.batch),p.cap?num(p.cap):'No cap',num(p.cooldown_days)+' d'])add(row,'span',v);
     }
-    if(settings?.editable&&config?.managed==='page')button(box,'Edit '+a.app,()=>appEditor(config));
+    if(cards[i].edit)button(box,'Edit '+a.app,()=>appEditor(config));
     else add(box,'p','Managed in the settings file');
   }});
   account();
@@ -553,13 +606,15 @@ function renderQueue(){
   const shown=entries.filter(([row,why])=>(!app||app===row.app)&&
     (!status||(status==='open'?reviewOpen(row):status===(row.status||'pending')))&&(!reason||why.some(([key])=>key===reason)));
   const node=$('#items'),active=document.activeElement.closest('details.queue-issue');
-  const opened=new Set([...node.querySelectorAll('details[open]')].map(el=>el.dataset.key));
+  let layout;
   stable(node,[shown,queueRows.length],f=>{
+    layout=reduce('queue-layout',{keys:shown.map(([row])=>row.key),active:active?.dataset.key,
+      opened:[...node.querySelectorAll('details[open]')].map(el=>el.dataset.key)});
     if(!shown.length)add(f,'div',queueRows.length?'No matching queue issues. Change or clear your filters.':'No queue issues have been saved.','hc-card hc-empty');
-    for(const [row,reasons] of shown)queueIssue(f,row,reasons,opened.has(row.key));
+    shown.forEach(([row,reasons],i)=>queueIssue(f,row,reasons,layout.open[i]));
   });
-  if(active&&!active.isConnected){
-    const next=[...node.children].find(el=>el.dataset.key===active.dataset.key)?.querySelector('summary');
+  if(layout?.restore&&!active.isConnected){
+    const next=node.children[layout.focus]?.querySelector('summary');
     (next||queueApp).focus();
   }
   const count=num(shown.length)+(shown.length!==queueRows.length?' of '+num(queueRows.length):'')+
@@ -582,26 +637,23 @@ function clearPages(){
 }
 function applyActivityFilters(){updateClear();clearPages();refresh()}
 async function activity(more=false){
-  const id=++paging,params=new URLSearchParams();
-  for(const el of activityFilters)params.set(el.id,el.value);
-  if(titleFilter)params.set('title',titleFilter);
-  const filtered=[...params.values()].some(Boolean);
+  const id=++paging,params=activityFilters.map(el=>({key:el.id,label:el.value}));
+  if(titleFilter)params.push({key:'title',label:titleFilter});
+  const filtered=params.some(p=>p.label);
   updateClear();
-  const eventsUrl=()=>'api/events?'+params.toString().replaceAll('+','%20');
-  if(more&&lastPage){
-    const end=lastPage.at(-1).at;params.set('before',end+1);params.set('skip',lastPage.filter(x=>x.at===end).length);
-  }
-  const result=await api(eventsUrl());
+  const eventsUrl=cursor=>'api/events?'+new URLSearchParams(reduce('activity-params',{params,cursor})
+    .map(({key,label})=>[key,label])).toString().replaceAll('+','%20');
+  const cursorFor=(rows,limit)=>{
+    const end=rows.at(-1).at;return {before:end+1,skip:rows.filter(x=>x.at===end).length,limit};
+  };
+  const result=await api(eventsUrl(more&&lastPage?cursorFor(lastPage):null));
   if(id!==paging||!online)return;
   if(!more&&lastPage?.length>50){
     // Preserve loaded pages when the newest page has not moved. When it has,
     // rebuild the visible range using the same cursor as the Load more button.
     if(JSON.stringify(result.events)===JSON.stringify(lastPage.slice(0,50)))return;
     while(result.more&&result.events.length<lastPage.length){
-      const end=result.events.at(-1).at;
-      params.set('before',end+1);params.set('skip',result.events.filter(x=>x.at===end).length);
-      params.set('limit',Math.min(200,lastPage.length-result.events.length));
-      const next=await api(eventsUrl());
+      const next=await api(eventsUrl(cursorFor(result.events,Math.min(200,lastPage.length-result.events.length))));
       if(id!==paging||!online)return;
       result.events.push(...next.events);result.more=next.more;
     }
@@ -648,12 +700,13 @@ function applyTitle(){
 }
 titleInput.oninput=updateClear;
 titleInput.onchange=applyTitle;
-titleInput.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();applyTitle()}};
+titleInput.onkeydown=e=>{if(reduce('activity-submit-key',{key:e.key,composing:e.isComposing})){e.preventDefault();applyTitle()}};
 for(const el of activityFilters)el.onchange=applyActivityFilters;
 $('#which').onchange=()=>refresh();
 clearFilters.onclick=()=>{
-  titleInput.value=titleFilter='';
-  for(const el of activityFilters)el.value='';
+  const reset=reduce('activity-reset');
+  titleInput.value=titleFilter=reset.title;
+  for(const el of activityFilters)el.value=reset[el.id];
   titleInput.focus();applyActivityFilters();
 };
 window.onhashchange=()=>{if(online){
@@ -664,5 +717,15 @@ window.onhashchange=()=>{if(online){
 }};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&online)refresh()});
 async function poll(){if(!document.hidden&&online)await refresh();setTimeout(poll,lastData?.running?1500:10000)}
-discover();setTimeout(poll,10000);
+let reduce;
+try{
+  const blob=$('#scout-wasm');
+  reduce=createReducer(Uint8Array.from(atob(blob.textContent),c=>c.charCodeAt(0)));
+  blob.remove();discover();setTimeout(poll,10000);
+}catch(error){
+  $('#auth').hidden=true;
+  $('#sync').hidden=false;Hemo.status($('#sync'),'offline');
+  text($('#notice'),'Cannot start the Scout dashboard. Reload to try again.');
+  throw error;
+}
 </script></body></html>"##

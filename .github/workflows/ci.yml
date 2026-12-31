@@ -58,6 +58,7 @@ jobs:
           source .github/scripts/blood.sh
           blood pkg fetch --offline
           git diff --exit-code -- package.lock
+          python3 -B scripts/embed-client.py --check
           blood check
           blood lint
           blood test
@@ -66,6 +67,7 @@ jobs:
           (
             python3 tests/run_all.py ./hemoscout-native
             python3 tests/fake_engine.py ./hemoscout-native
+            node --test tests/client_policy.cjs
             for test in tests/*.mjs; do node "$test"; done
           ) &
           test_pid=$!
@@ -79,6 +81,7 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/ui" --no-save --ignore-scripts playwright-core@1.66.1
           "$RUNNER_TEMP/ui/node_modules/.bin/playwright-core" install --with-deps chromium
           NODE_PATH="$RUNNER_TEMP/ui/node_modules" bash .github/scripts/browser.sh
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" python3 -B tests/client_browser_test.py ./hemoscout-native
       - name: Package static executable and smoke-test Docker image
         env:
           ARCH: ${{ matrix.arch }}

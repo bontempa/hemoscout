@@ -1,0 +1,38 @@
+namespace scout_client
+
+extern service Host {
+    fn output(value: [u8]) = "scout_output"
+}
+
+fn get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { return x.to_owned() }
+    .Null
+}
+fn word(v: std.json.Value, key: str) -> str { get(v,key).as_str() ?? "" }
+fn flag(v: std.json.Value, key: str) -> bool { if get(v,key) is .Bool(b) { b } else { false } }
+
+@derive(std.Json)
+struct Choice { key: str = "", label: str = "" }
+@derive(std.Json)
+struct Cursor { before: u64 = 0, skip: u64 = 0, limit: u64 = 0 }
+@derive(std.Json)
+struct Filters { app: str = "", kind: str = "", action: str = "", title: str = "" }
+
+@export("scout_reduce")
+pub fn reduce(data: [u8]) {
+    let v: std.json.Value = std.json.decode_bytes(data) ?? return
+    let reply = match word(v,"op") {
+        "editor-fields" => std.json.encode(editor_fields(v))
+        "editor-submit" => std.json.encode(editor_submit(v))
+        "app-key-reason" => std.json.encode(app_key_reason(v))
+        "chart-captions" => std.json.encode(chart_captions(v))
+        "rank-groups" => std.json.encode(rank_groups(v))
+        "dashboard-cards" => std.json.encode(dashboard_cards(v))
+        "queue-layout" => std.json.encode(queue_layout(v))
+        "activity-params" => std.json.encode(activity_params(v))
+        "activity-reset" => std.json.encode(Filters {})
+        "activity-submit-key" => std.json.encode(word(v,"key") == "Enter" && !flag(v,"composing"))
+        _ => return
+    }
+    provide { Host } { Host.output(reply) }
+}

@@ -1,0 +1,61 @@
+namespace scout_client
+
+// DOM values never enter this interface. Browser validity and comparisons of
+// host-held strings (including passwords and URLs) arrive as facts.
+@derive(std.Json)
+struct EditorFields { show: Vec<bool> }
+
+fn member(list: str, value: str) -> bool {
+    for part in list.split(" ") { if part == value { return true } }
+    false
+}
+
+fn app_key_reason(v: std.json.Value) -> str {
+    if !flag(v,"address_equal") { return "address" }
+    if !flag(v,"type_equal") { return "type" }
+    if flag(v,"tls_downgrade") { return "TLS protection" }
+    ""
+}
+
+fn editor_fields(v: std.json.Value) -> EditorFields {
+    let selector = word(v,"selector")
+    let rows: Vec<str> = std.json.decode_bytes(std.json.encode(get(v,"rows"))) ?? []
+    let show: Vec<bool> = []
+    for row in rows { show.push(member(row,selector)) }
+    EditorFields { show }
+}
+
+@derive(std.Json)
+struct EditorControl {
+    name: str = "", kind: str = "", disabled: bool = false, valid: bool = false,
+    checked: bool = false, mismatch: bool = false
+}
+
+@derive(std.Json)
+struct EditorInput { index: u64, name: str, checked: bool }
+
+@derive(std.Json)
+struct EditorSubmit { action: str = "", index: u64 = 0, inputs: Vec<EditorInput> = [] }
+
+fn editor_submit(v: std.json.Value) -> EditorSubmit {
+    let mode = word(v,"mode")
+    match mode {
+        "save" => { if !flag(v,"submit") { return EditorSubmit {} } }
+        "test" => {}
+        _ => { return EditorSubmit {} }
+    }
+    let allowed = get(v,"allowed").as_str()
+    let controls: Vec<EditorControl> = std.json.decode_bytes(std.json.encode(get(v,"controls"))) ?? []
+    let inputs: Vec<EditorInput> = []
+    for i in 0..controls.len() {
+        let c = controls[i]
+        if c.disabled || c.name == "" { continue }
+        if allowed is .Some(names) { if !member(names,c.name) { continue } }
+        if !c.valid { return EditorSubmit { action: "invalid", index: i } }
+        if c.mismatch { return EditorSubmit { action: "mismatch", index: i } }
+        if c.kind != "radio" || c.checked {
+            inputs.push(EditorInput { index: i, name: c.name.clone(), checked: c.kind == "checkbox" })
+        }
+    }
+    EditorSubmit { action: mode, inputs }
+}

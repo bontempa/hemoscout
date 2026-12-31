@@ -6,6 +6,7 @@ priv fn page() -> str {
     body.push(hemocore.ui.SCRIPT)
     body.push(STYLE)
     body.push(CONTENT)
+    body.push(CLIENT_WASM)
     body.push(SCRIPT)
     body
 }

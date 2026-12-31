@@ -2,6 +2,7 @@
 import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import client from './client_fixture.cjs';
 const source=readFileSync(new URL('../script.blood',import.meta.url),'utf8').split('<script>')[1].split('</script>')[0];
 assert.doesNotMatch(source,/innerHTML|outerHTML|insertAdjacentHTML/);
 class Node {
@@ -12,6 +13,7 @@ class Node {
   replaceChildren(){this.children=[]}
   get tree(){return [this,...this.children.flatMap(n=>n.tree)]}
   get elements(){return this.tree.filter(n=>n.name)}
+  get validity(){return {valid:!this.required||!!this.value}}
   add(o){if(!this.value)this.value=o.value}
   closest(){return this.hidden||this.parentNode?.closest()}
   setAttribute(){} reset(){} focus(){} scrollIntoView(){} showModal(){} close(){} reportValidity(){return !this.required||!!this.value}
@@ -25,7 +27,9 @@ assert.doesNotMatch(shared,/innerHTML|outerHTML|insertAdjacentHTML/);
 const helpers=shared.slice(shared.indexOf('function el('),shared.indexOf('function label('));
 const questions=[],toasts=[],posts=[];let accept=true,session={setup:true,signed_in:false,methods:['password','token']};
 let refreshed=0,status=200;
-const ctx={$,all:s=>s==='[data-for]'?editor.tree.filter(n=>n.dataset.for):[],document:{createElement:t=>new Node(t)},
+const reducer=client.reducer(),inputs=[];
+const ctx={$,reduce:(op,args)=>{inputs.push([op,JSON.stringify(args)]);return reducer(op,args)},
+  all:s=>s==='[data-for]'?editor.tree.filter(n=>n.dataset.for):[],document:{createElement:t=>new Node(t)},
   Option:class{constructor(label,value){this.value=value}},window:{},location:{pathname:'/nested/scout/'},AbortSignal,
   Hemo:{status(){},toast:msg=>toasts.push(msg),confirm:async options=>{questions.push(options);return accept}},setTimeout:cb=>cb(),clearPages(){},clearQueue(){},refresh(){refreshed++},online:false,serial:0,lastData:null,
   fetch:async(path,options)=>{
@@ -71,6 +75,8 @@ command('Test connection').onclick();assert.equal(posts.length,0);
 assert.match(field('key').placeholder,/address/);
 editor.onsubmit(submit);assert.equal(posts.length,0);
 field('url').value=original.url+'/';field('url').oninput();assert.equal(field('key').required,false);
+field('url').value='\u00a0'+original.url+'/\u00a0';field('url').oninput();assert.equal(field('key').required,false);
+field('url').value=original.url+'//';field('url').oninput();assert.equal(field('key').required,true);
 field('url').value=original.url;
 field('type').value='radarr';field('type').onchange();assert.equal(field('key').required,true);
 assert.match(field('key').placeholder,/type/);
@@ -115,6 +121,9 @@ command('Delete').onclick();await tick();assert.equal(posts.pop()[0],'api/settin
 ctx.passwordEditor();field('old').value='previous demo';field('new').value='new demo password';
 editor.onsubmit(submit);assert.equal(posts.length,0);field('repeat').value=field('new').value;editor.onsubmit(submit);await tick();
 assert.deepEqual(posts.pop(),['api/settings/password',{old:'previous demo',new:'new demo password'}]);
+assert.ok(inputs.some(([op,args])=>op==='editor-submit'&&args.includes('"mismatch":true')));
+for(const [,args] of inputs)for(const marker of ['previous demo','new demo password','fictional-demo-key','http://series:8989'])
+  assert.ok(!args.includes(marker));
 ctx.widget('create');await tick();assert.equal(field('widget').value,'one-time-demo');assert.ok(command('Copy key'));
 ctx.closeEditor();assert.equal(field('widget'),undefined);ctx.widget('delete');await tick();assert.equal(questions.at(-1).accept,'Revoke');assert.equal(questions.at(-1).danger,true);
 assert.deepEqual(posts.pop(),['api/settings/api-key',{action:'delete'}]);
